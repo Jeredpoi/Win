@@ -232,10 +232,15 @@ pub struct Config {
     pub no_cpu_fan: bool,
     pub eco: EcoMode,
     pub eco_custom: Eco,
+    /// Под нагрузкой экономия отступает. В старых настройках поля нет: там человек выбирал постоянную.
+    #[serde(default)]
+    pub eco_auto: bool,
     /// Программы, которые всегда работают в режиме эффективности.
     pub eco_apps: Vec<String>,
     /// Рублей за кВт·ч.
     pub tariff: f32,
+    /// Замеры по ваттметру в розетке.
+    pub outlet: Vec<crate::wall::Point>,
 }
 
 impl Default for Config {
@@ -254,8 +259,10 @@ impl Default for Config {
             no_cpu_fan: false,
             eco: EcoMode::Off,
             eco_custom: Eco::default(),
+            eco_auto: true,
             eco_apps: vec![],
             tariff: 6.0,
+            outlet: vec![],
         }
     }
 }
@@ -337,7 +344,8 @@ impl Config {
             *l = Limits { cpu: l.cpu.clamp(70.0, 100.0), gpu: l.gpu.clamp(70.0, 95.0) };
         }
         self.eco_custom = self.eco_custom.repaired();
-        self.tariff = self.tariff.clamp(0.0, 1000.0);
+        self.tariff = if self.tariff.is_finite() { self.tariff.clamp(0.0, 1000.0) } else { 6.0 };
+        self.outlet.retain(|p| p.wall.is_finite() && p.chips.is_finite() && p.chips >= 0.0 && p.wall >= p.chips);
         // Одинаковые имена не различить в списке: нумеруем.
         let mut ids: Vec<String> = self.fans.keys().cloned().collect();
         ids.sort();
@@ -468,6 +476,7 @@ mod tests {
         assert!(!c.animate);
         assert_eq!(c.presets.len(), 5);
         assert_eq!((c.eco, c.eco_custom, c.tariff), (EcoMode::Off, Eco::LIGHT, 6.0));
+        assert!(!c.eco_auto && Config::default().eco_auto);
         let p: Preset = serde_json::from_str(r#"{"id":"a","name":"a","default_mode":"Bios","smart":{"target":60,"min":20,"max":90,"response":0.5}}"#).unwrap();
         assert_eq!(p.eco, None);
     }

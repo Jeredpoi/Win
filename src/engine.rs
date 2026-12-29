@@ -97,6 +97,10 @@ pub struct Live {
     /// Расход энергии по дням и номер сегодняшнего дня.
     pub usage: Arc<Usage>,
     pub today: i64,
+    /// Оценка от розетки, если человек сверил датчики с ваттметром.
+    pub wall: Option<f32>,
+    /// ПК занят, и общая экономия отступила.
+    pub busy: bool,
 }
 
 pub enum Cmd {
@@ -164,10 +168,16 @@ impl Engine {
             uptime: 0,
             usage: Arc::default(),
             today: 0,
+            wall: None,
+            busy: false,
         };
         let shared = Arc::new(Mutex::new(Shared { cfg, live, note: None }));
         let (tx, rx) = channel();
         let e = Self { shared, tx, want_procs: Arc::default() };
+        if persist {
+            let me = e.clone();
+            energy::on_session_end(move || me.stop());
+        }
         let me = e.clone();
         std::thread::Builder::new().name("engine".into()).spawn(move || Worker::new(me, backend, persist).run(rx)).unwrap();
         e
@@ -214,6 +224,10 @@ struct Worker {
     power: Option<energy::Keeper>,
     eco_apps: energy::Apps,
     usage: Usage,
+    meter: usage::Meter,
+    auto: energy::Auto,
+    /// Для какой своей экономии собраны спокойные замеры.
+    calm_of: energy::Eco,
     log: Option<std::fs::File>,
     tick: u64,
 }
@@ -247,10 +261,13 @@ impl Worker {
             spin: None,
             calib: None,
             last_frame: None,
+            calm_of: saved.eco_custom,
             saved,
             power,
             eco_apps: Default::default(),
             usage: if persist { Usage::load() } else { Usage::demo(today) },
+            meter: Default::default(),
+            auto: Default::default(),
             log: None,
             tick: 0,
         }
@@ -267,10 +284,12 @@ impl Worker {
                         self.save();
                         self.save_memory();
                         self.save_usage();
-                        drop(self.hw);
+                        // План питания возвращается, пока помощник датчиков прощается с платой.
+                        let power = self.power.map(energy::Keeper::close);
                         self.eco_apps.release(energy::efficiency);
-                        if let Some(p) = self.power {
-                            p.finish(Duration::from_secs(2));
+                        drop(self.hw);
+                        if let Some(p) = power {
+                            p.wait(Duration::from_secs(3));
                         }
                         let _ = done.send(());
                         return;
@@ -499,6 +518,8 @@ impl Worker {
             } else if stale {
                 g.live.inputs.cpu = None;
                 g.live.inputs.gpu = None;
+                g.live.inputs.cpu_w = None;
+                g.live.inputs.gpu_w = None;
             }
             g.cfg.clone()
         };
@@ -509,14 +530,21 @@ impl Worker {
 
         let (id, reason) = self.choose_preset(&cfg);
         let Some(preset) = cfg.preset(&id) else { return };
-        if let Some(p) = &mut self.power {
-            p.want(energy::Want { plan: preset.power_plan.clone(), eco: preset.eco.unwrap_or(cfg.eco).eco(cfg.eco_custom) });
-        }
-
-        let (frame, inputs) = {
+        let (frame, inputs, core) = {
             let g = self.e.lock();
-            (g.live.frame.clone(), g.live.inputs)
+            (g.live.frame.clone(), g.live.inputs, g.live.cores.iter().copied().fold(0.0, f32::max))
         };
+        // Пока датчики молчат, игру не разглядеть: не замедляем.
+        let busy = self.auto.step(inputs.cpu_load, core, inputs.gpu_load, dt) || stale;
+        if let Some(p) = &mut self.power {
+            p.want(energy::Want { plan: preset.power_plan.clone(), eco: energy::wish(preset.eco, cfg.eco, cfg.eco_custom, cfg.eco_auto, busy) });
+        }
+        let eco_mode = preset.eco.unwrap_or(cfg.eco);
+        if cfg.eco_custom != self.calm_of {
+            // Своя экономия стала другой, прежние замеры к ней не относятся.
+            self.usage.calm.remove(&energy::EcoMode::Custom);
+            self.calm_of = cfg.eco_custom;
+        }
         let limits = cfg.limits.unwrap_or_else(|| Limits::for_cpu(&self.e.lock().live.info.cpu));
         let calib = self.calibrate(&frame, &inputs, limits, stale);
         let bios_lost = self.hw.bios_lost();
@@ -610,8 +638,14 @@ impl Worker {
             watts: inputs.cpu_w.zip(inputs.gpu_w).map(|(a, b)| a + b).or(inputs.cpu_w).or(inputs.gpu_w),
         };
         let today = usage::day_of(&sys::stamp()).unwrap_or(0);
-        if !stale && let Some(w) = sample.watts {
-            self.usage.add(today, w, dt);
+        let wall = crate::wall::estimate(&cfg.outlet, inputs.cpu_w, inputs.gpu_w);
+        // Считаем только свежие показания и настоящее время между ними.
+        if got && let Some(w) = sample.watts {
+            let secs = self.meter.step(Instant::now());
+            self.usage.add(today, w, wall, secs);
+            if self.persist && inputs.cpu_w.is_some() && self.auto.calm() {
+                self.usage.add_calm(eco_mode, w, secs);
+            }
         }
         if let Some(f) = &mut self.log {
             use std::io::Write;
@@ -632,6 +666,8 @@ impl Worker {
         live.seq += 1;
         live.usage = Arc::new(self.usage.clone());
         live.today = today;
+        live.busy = busy;
+        live.wall = wall;
         live.spinning = self.spin.as_ref().map(|s| s.0.clone());
         live.calibration = self.calib.as_ref().map(|c| Calibration { fan: c.fan.clone(), progress: c.step as f32 / CALIB_STEPS.len() as f32 });
         live.history.push_back(sample);

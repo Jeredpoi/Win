@@ -86,7 +86,8 @@ impl Frame {
     fn power(&self, hw: impl Fn(&Sensor) -> bool) -> Option<f32> {
         self.sensors
             .iter()
-            .filter(|s| hw(s) && s.kind == "Power" && (s.name.contains("Package") || s.name.contains("Board")))
+            // Вся микросхема или вся карта. «Total» так называет Intel Arc.
+            .filter(|s| hw(s) && s.kind == "Power" && ["Package", "Board", "Total"].iter().any(|n| s.name.contains(n)))
             .filter_map(|s| s.value.filter(|v| *v > 0.5 && *v < 1500.0))
             .reduce(f32::max)
     }
@@ -94,7 +95,9 @@ impl Frame {
         self.power(|s| s.hw_type == "Cpu")
     }
     pub fn gpu_power(&self) -> Option<f32> {
-        self.power(|s| self.main_gpu(&s.hw, &s.hw_type))
+        // Встройка AMD сидит в самом процессоре, и его «Package» её уже посчитал.
+        let inside = |s: &Sensor| s.hw_type == "GpuAmd" && s.hw.ends_with("Graphics") && !s.hw.contains("RX");
+        self.power(|s| self.main_gpu(&s.hw, &s.hw_type) && !inside(s))
     }
 
     pub fn temp_by_id(&self, id: &str) -> Option<f32> {
@@ -134,6 +137,24 @@ pub trait Backend: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_is_whole_chip_and_counted_once() {
+        let s = |hw: &str, ty: &str, name: &str, v| Sensor { name: name.into(), hw: hw.into(), hw_type: ty.into(), kind: "Power".into(), value: Some(v), ..Default::default() };
+        let mut f = Frame {
+            sensors: vec![
+                s("i7", "Cpu", "CPU Package", 65.0), s("i7", "Cpu", "CPU Cores", 50.0), s("i7", "Cpu", "CPU Platform", 90.0),
+                s("Arc", "GpuIntel", "GPU Package", 120.0), s("Arc", "GpuIntel", "GPU Total", 170.0),
+            ],
+            ..Default::default()
+        };
+        assert_eq!((f.cpu_power(), f.gpu_power()), (Some(65.0), Some(170.0)));
+        f.sensors = vec![s("Ryzen", "Cpu", "Package", 40.0), s("Ryzen", "Cpu", "Core #1 (SMU)", 9.0), s("AMD Radeon(TM) Graphics", "GpuAmd", "GPU Package", 38.0)];
+        assert_eq!((f.cpu_power(), f.gpu_power()), (Some(40.0), None));
+        f.sensors.push(s("AMD Radeon RX 7800 XT", "GpuAmd", "GPU Core", 90.0));
+        f.sensors.push(s("AMD Radeon RX 7800 XT", "GpuAmd", "GPU Package", 150.0));
+        assert_eq!(f.gpu_power(), Some(150.0));
+    }
 
     #[test]
     fn integrated_gpu_does_not_drive_the_card() {
