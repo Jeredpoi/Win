@@ -32,6 +32,8 @@ pub struct Inputs {
     pub gpu_load: f32,
     pub cpu_w: Option<f32>,
     pub gpu_w: Option<f32>,
+    /// Самый горячий накопитель.
+    pub disk: Option<f32>,
 }
 
 impl Inputs {
@@ -164,6 +166,12 @@ pub enum Why {
     /// Чипам хватает, но тёплый воздух из корпуса надо выгнать.
     Air,
     Ceiling,
+    /// Быстрее крутить можно, но холоднее почти не станет.
+    Enough,
+    /// Ядро карты в порядке, а память или горячая точка нет.
+    Memory,
+    /// Корпусные обдувают горячий накопитель.
+    Disk,
     Holding,
     /// Идёт замер пользы корпусных.
     Trial,
@@ -190,6 +198,9 @@ impl Why {
             Why::Floor => "Прохладно, хватает минимума",
             Why::Air => "Чипам прохладно, выдуваю тепло из корпуса",
             Why::Ceiling => "Упёрся в верхний предел пресета",
+            Why::Enough => "Быстрее почти не поможет, поэтому тише",
+            Why::Memory => "Греется память видеокарты, прибавляю",
+            Why::Disk => "Греется накопитель, продуваю корпус",
             Why::Holding => "Держу температуру",
         }
     }
@@ -228,6 +239,11 @@ pub struct FanState {
     integral: f32,
     /// Чего регулятор хотел в последние секунды.
     recent: Vec<f32>,
+    /// Насколько дольше обычного не сбавлять. Растёт, если обороты ходят туда и обратно, как в игре с боями и меню.
+    hold: f32,
+    /// Крайняя точка последнего хода, его направление и сколько секунд назад сбавляли.
+    edge: (f32, f32),
+    fell: f32,
     /// Сколько секунд длится скачок, простой и ровная работа.
     spike: f32,
     idle: f32,
@@ -244,6 +260,10 @@ pub struct FanState {
     /// Остаток толчка: с места вентилятору нужно больше, чем на ходу.
     kick: f32,
     last: Option<f32>,
+    /// На сколько опущен потолок, раз выше толку нет, и с чего начинали: температура и ступень нагрузки.
+    cut: f32,
+    top: Option<(f32, f32)>,
+    top_secs: f32,
     panic: bool,
     pub why: Why,
 }
@@ -391,19 +411,50 @@ impl FanState {
     /// Ухо слышит не обороты, а их перемены. Прибавляем, если это нужно третью секунду подряд,
     /// сбавляем до самого большого из того, что требовалось недавно.
     fn calm(&mut self, want: f32, c: &Ctx) -> f32 {
-        let keep = ((8.0 + 24.0 * (1.0 - c.smart.response)) / c.dt).ceil().max(3.0) as usize;
+        self.rhythm(c.dt);
+        let base = 8.0 + 24.0 * (1.0 - c.smart.response);
+        let ticks = |secs: f32| (secs / c.dt).ceil().max(3.0) as usize;
         self.recent.push(want);
-        let extra = self.recent.len().saturating_sub(keep);
+        let extra = self.recent.len().saturating_sub(ticks(base + self.hold));
         self.recent.drain(..extra);
         let Some(o) = self.out else { return want };
         if self.silent {
             return want;
         }
+        let near = self.recent.iter().rev().take(ticks(base)).copied().fold(want, f32::max);
+        // Нагрузка ходит волнами: стоим чуть выше средней потребности, а пики съедает масса радиатора.
+        let long = self.recent.iter().sum::<f32>() / self.recent.len() as f32;
+        let peak = self.recent.iter().copied().fold(want, f32::max);
+        let wave = long + (peak - long) * 0.35;
+        let waving = (self.hold / 60.0).min(1.0) * self.room.map_or(0.0, |r| ((r - 8.0) / 6.0).clamp(0.0, 1.0));
         if want > o {
             let sure = self.recent.iter().rev().take(3).copied().fold(f32::MAX, f32::min);
-            return if want > o + 12.0 || self.room.is_some_and(|r| r < 8.0) { want } else { sure.max(o) };
+            let up = if want > o + 12.0 || self.room.is_some_and(|r| r < 8.0) { want } else { sure.max(o) };
+            let soft = up.min(wave.max(o));
+            return up + (soft - up) * waving;
         }
-        self.recent.iter().copied().fold(want, f32::max).min(o)
+        (near + (wave - near) * waving).max(want).min(o)
+    }
+
+    /// Сбавил и через пару минут снова прибавил: значит, поторопился. В следующий раз ждём дольше.
+    fn rhythm(&mut self, dt: f32) {
+        const TURN: f32 = 5.0;
+        self.fell += dt;
+        self.hold -= self.hold * dt / 900.0;
+        let Some(o) = self.out else { return };
+        let (at, dir) = self.edge;
+        if at == 0.0 || (o - at) * dir > 0.0 {
+            self.edge.0 = o;
+        } else if (o - at).abs() > TURN {
+            let up = o > at;
+            if up && dir < 0.0 && self.fell < 240.0 {
+                self.hold = (self.hold * 1.3 + 25.0).min(150.0);
+            }
+            if !up {
+                self.fell = 0.0;
+            }
+            self.edge = (o, if up { 1.0 } else { -1.0 });
+        }
     }
 
     /// Последняя правка перед отправкой: обходим обороты, на которых корпус гудит.
@@ -460,9 +511,11 @@ impl FanState {
         let heat = self.heat.map_or(c.inp.heat(), |h| h + (c.inp.heat() - h) * (dt / 30.0).min(1.0));
         self.heat = Some(heat);
         let airing = case && s.air > 0.0;
+        // Накопители NVMe сбрасывают скорость градусах на 80, а своего вентилятора у них нет.
+        let disk = if case { c.inp.disk.map_or(0.0, |t| ((t - 64.0) / 14.0).clamp(0.0, 1.0)) } else { 0.0 };
         let (calm, wake) = match place {
             Place::Gpu => (temp < 50.0 && watts < 50.0, temp > 55.0 || watts > 100.0),
-            _ => (temp < target - 14.0 && self.slope < 0.1 && !(airing && heat > 80.0), temp > target - 7.0 || (airing && heat > 110.0)),
+            _ => (temp < target - 14.0 && self.slope < 0.1 && !(airing && heat > 80.0) && disk == 0.0, temp > target - 7.0 || disk > 0.2 || (airing && heat > 110.0)),
         };
         self.idle = if calm { self.idle + dt } else { 0.0 };
         if self.silent && (wake || !c.fan.can_stop) {
@@ -486,16 +539,27 @@ impl FanState {
         let kp = 1.5 + 2.0 * s.response;
         let ki = 0.03 + 0.05 * s.response;
         let raw_out = base + kp * err + self.integral;
+        // Нагрузка сменилась или до опасного недалеко: найденный тихий потолок больше не годится.
+        if headroom < 10.0 || c.taken || self.top.is_some_and(|t| (t.1 - level).abs() > 0.8) {
+            (self.cut, self.top, self.top_secs) = (0.0, None, 0.0);
+        }
+        let roof = s.max - self.cut;
         // Не копим ошибку, когда упёрлись в предел.
-        if !spiking && !c.taken && lag * err >= -BAND * err.abs() && (raw_out < s.max || err < 0.0) && (raw_out > s.min || err > 0.0) {
+        if !spiking && !c.taken && lag * err >= -BAND * err.abs() && (raw_out < roof || err < 0.0) && (raw_out > s.min || err > 0.0) {
             self.integral = (self.integral + ki * err * dt).clamp(-span, span);
         }
         // За 5 градусов до предела потолок пресета плавно снимается.
         let relief = ((5.0 - headroom) / 5.0).clamp(0.0, 1.0);
-        let out = (base + kp * err + self.integral).clamp(s.min, s.max + (100.0 - s.max) * relief);
+        let out = (base + kp * err + self.integral).clamp(s.min, roof + (100.0 - roof) * relief);
+        if out >= roof - 0.5 && t > target + 1.0 && !spiking && c.learn && headroom >= 10.0 {
+            self.seek(level, span, 0.6 + 1.2 * lazy, dt);
+        }
 
         // Чем больше тепла в корпусе, тем сильнее продув, даже если до цели далеко. На 250 Вт он полный.
         let air = if airing { s.min + span * s.air * ((heat - 40.0) / 210.0).clamp(0.0, 1.0) } else { 0.0 };
+        let cool = s.min + span * 0.7 * disk;
+        let for_disk = disk > 0.0 && cool > air;
+        let air = if disk > 0.0 { air.max(cool) } else { air };
         let blowing = air > out;
 
         // Ровно держим цель или уверенно лежим на пределе: это и есть знание, запоминаем.
@@ -513,9 +577,11 @@ impl FanState {
         let out = out.max(air);
         let cur = self.out.map_or(out, |o| o - c.fan.trim);
         self.why = if blowing && t < target + 3.0 {
-            Why::Air
+            if for_disk { Why::Disk } else { Why::Air }
         } else if spiking {
             Why::Spike
+        } else if self.cut > 0.0 && out >= roof - 0.5 && t > target + 1.0 {
+            Why::Enough
         } else if out >= s.max - 0.5 && t > target + 1.0 {
             Why::Ceiling
         } else if out > cur + 4.0 {
@@ -530,6 +596,23 @@ impl FanState {
             Why::Holding
         };
         out
+    }
+
+    /// Цель не достать и на пределе. Раз в минуту сбавляем на ступень и смотрим, стало ли теплее.
+    /// Верхние проценты оборотов дают больше всего шума и меньше всего прохлады.
+    fn seek(&mut self, level: f32, span: f32, allow: f32, dt: f32) {
+        self.top_secs += dt;
+        if self.top_secs < 60.0 || self.slope.abs() > 0.05 {
+            return;
+        }
+        self.top_secs = 0.0;
+        let base = self.top.get_or_insert((self.soak, level)).0;
+        let rise = self.soak - base;
+        if rise > allow {
+            self.cut = (self.cut - 4.0).max(0.0);
+        } else if rise < allow - 0.5 && self.cut + 4.0 <= span * 0.5 {
+            self.cut += 4.0;
+        }
     }
 
     pub fn panicking(&self) -> bool {
@@ -553,7 +636,7 @@ mod tests {
     use crate::hw::demo::Demo;
 
     fn fan(place: Place) -> Fan {
-        Fan { label: "x".into(), place, min: 20.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0 }
+        Fan { label: "x".into(), place, min: 20.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: false, count: 1 }
     }
     fn at(t: f32) -> Inputs {
         Inputs { cpu: Some(t), cpu_load: 50.0, ..Default::default() }
@@ -851,6 +934,7 @@ mod tests {
                         gpu_load: 30.0,
                         cpu_w: fr.cpu_power(),
                         gpu_w: fr.gpu_power(),
+                        disk: None,
                     };
                     let mut cpu_out = 0.0;
                     for (i, c) in fr.controls.iter().enumerate() {

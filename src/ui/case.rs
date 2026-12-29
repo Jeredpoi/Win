@@ -7,7 +7,7 @@ mod scene;
 
 use super::theme::*;
 use super::widgets::ease;
-use crate::config::{Config, Place};
+use crate::config::{Config, Fan, Place};
 use crate::engine::Live;
 use crate::hw::Control;
 use air::{Air, Flow, Jet, heat_color};
@@ -26,6 +26,18 @@ pub struct CaseView {
     /// Угол и сглаженные обороты: датчик приходит раз в секунду, а крутиться надо плавно.
     spin: HashMap<String, (f32, f32)>,
     air: Air,
+}
+
+/// Начало номера у вентиляторов, которых плата не видит.
+const FREE: &str = "free/";
+
+/// С какой скоростью крутить на схеме. Без датчика судим по команде.
+fn pace(c: &Control, f: &Fan) -> f32 {
+    match (f.blind, c.value) {
+        (false, _) => c.rpm.unwrap_or(0.0),
+        (true, Some(p)) => p * 13.0,
+        (true, None) => 800.0,
+    }
 }
 
 fn hotness(t: Option<f32>) -> f32 {
@@ -94,26 +106,38 @@ impl CaseView {
         let mm = |x: f32, y: f32| org + vec2(x, y) * k;
         let mut s = Draft::new(org, k);
 
-        let seen: Vec<&Control> = live.frame.controls.iter().filter(|c| cfg.fans.get(&c.id).is_some_and(|f| f.seen)).collect();
+        // Передние мимо платы: их видит только человек, поэтому крутим с обычной скоростью.
+        let mut cards = cfg.fans.clone();
+        let ghosts: Vec<Control> = (0..cfg.front_free.min(3)).map(|i| Control { id: format!("{FREE}{i}"), ..Default::default() }).collect();
+        for c in &ghosts {
+            let label = "Передний, питается мимо платы".into();
+            cards.insert(c.id.clone(), Fan { label, place: Place::Front, min: 0.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: true, count: 1 });
+        }
+        let cards = &cards;
+        let seen: Vec<&Control> = live.frame.controls.iter().chain(&ghosts).filter(|c| cards.get(&c.id).is_some_and(|f| f.seen)).collect();
         for c in &seen {
-            let rpm = c.rpm.unwrap_or(0.0);
+            let rpm = pace(c, &cards[&c.id]);
             let s = self.spin.entry(c.id.clone()).or_insert((c.id.len() as f32, if animate { 0.0 } else { rpm }));
             s.1 += (rpm - s.1) * if animate { (dt * 2.2).min(1.0) } else { 1.0 };
             // Настоящие 25 оборотов в секунду слились бы в пятно, поэтому замедляем, но разницу сохраняем.
             s.0 = (s.0 + dt * s.1 / 60.0 * 0.055 * TAU) % TAU;
         }
 
-        let water = seen.iter().any(|c| cfg.fans[&c.id].place == Place::Pump);
+        let water = seen.iter().any(|c| cards[&c.id].place == Place::Pump);
         // У СЖО разъём процессора крутит вентиляторы радиатора под крышей.
-        let stand = |c: &Control| match cfg.fans[&c.id].place {
+        let stand = |c: &Control| match cards[&c.id].place {
             Place::Cpu if water => Place::Top,
             p => p,
         };
         // Порядок мест и есть порядок рисования: от дальних к ближним.
         let mut fans: Vec<(&Control, Place, Rotor)> = vec![];
+        // Который по счёту вентилятор на своём разъёме.
+        let mut copies = vec![];
         for place in [Place::Rear, Place::Top, Place::Front, Place::Pump, Place::Cpu, Place::Gpu, Place::Bottom] {
-            let here: Vec<&Control> = seen.iter().copied().filter(|c| stand(c) == place).collect();
-            fans.extend(here.iter().enumerate().map(|(i, c)| (*c, place, mount(place, i, here.len(), water))));
+            // Соседи по разъёму стоят через одного: у карты с двумя каналами это как раз крайние.
+            let here: Vec<(usize, &Control)> = (0..3).flat_map(|k| seen.iter().copied().filter(move |c| cards[&c.id].count() > k).map(move |c| (k, c))).filter(|(_, c)| stand(c) == place).collect();
+            copies.extend(here.iter().map(|x| x.0));
+            fans.extend(here.iter().enumerate().map(|(i, (_, c))| (*c, place, mount(place, i, here.len(), water))));
         }
         // Второй вентилятор кулера стоит за рёбрами: нажимается только его видимый край.
         let shown = |s: &Draft, r: &Rotor| {
@@ -124,7 +148,7 @@ impl CaseView {
             }
             b
         };
-        let (looks, focus): (Vec<Look>, Vec<Option<Rect>>) = fans.iter().map(|(c, _, r)| self.touch(ui, shown(&s, r), c, cfg, live.stalled.contains(&c.id), selected)).unzip();
+        let (looks, focus): (Vec<Look>, Vec<Option<Rect>>) = fans.iter().zip(&copies).map(|((c, _, r), k)| self.touch(ui, shown(&s, r), (c, *k), &cards[&c.id], live.stalled.contains(&c.id), selected)).unzip();
 
         let soft = |name: &str, v: f32| ease(ui, Id::unique(("case", name)), v, 0.9);
         let i = &live.inputs;
@@ -188,7 +212,7 @@ impl CaseView {
             fans.iter()
                 .filter(|f| want.contains(&f.1))
                 .map(|(c, _, fan)| {
-                    let top = cfg.fans[&c.id].max_rpm.unwrap_or(1500.0).max(400.0);
+                    let top = cards[&c.id].max_rpm.unwrap_or(1500.0).max(400.0);
                     Jet { fan: *fan, power: (self.spin[&c.id].1 / top).clamp(0.0, 1.0) }
                 })
                 .collect()
@@ -231,10 +255,14 @@ impl CaseView {
 
         // Обороты под каждым вентилятором, если им есть место.
         if k > 0.8 {
-            for (c, place, r) in &fans {
+            for ((c, place, r), copy) in fans.iter().zip(&copies) {
+                // На одном разъёме обороты одни на всех, повторять их незачем.
+                if *copy > 0 || c.id.starts_with(FREE) {
+                    continue;
+                }
                 let b = shown(&s, r);
                 let v = c.rpm.unwrap_or(0.0);
-                let label = if v < 1.0 { "стоит".into() } else { format!("{:.0} об/мин", ease(ui, Id::unique(("case-rpm", &c.id)), v, 0.8)) };
+                let label = if cards[&c.id].blind { format!("{:.0}%", c.value.unwrap_or(0.0)) } else if v < 1.0 { "стоит".into() } else { format!("{:.0} об/мин", ease(ui, Id::unique(("case-rpm", &c.id)), v, 0.8)) };
                 let job = ui.painter().layout_no_wrap(label, bold(13.0), CHAMBER_INK);
                 // У карты вентилятор лежит, подпись под ним. У стоячих она поверх нижнего края рамки.
                 let at = if *place == Place::Gpu { b.center_bottom() + vec2(0.0, 9.0) } else { b.center_bottom() - vec2(0.0, 6.0) };
@@ -282,14 +310,15 @@ impl CaseView {
     }
 
     /// Нажатие, подсказка и фокус. Область не меньше 28 точек, даже если вентилятор виден почти с торца.
-    fn touch(&self, ui: &Ui, seen: Rect, ctl: &Control, cfg: &Config, stalled: bool, selected: &mut Option<String>) -> (Look, Option<Rect>) {
+    fn touch(&self, ui: &Ui, seen: Rect, (ctl, copy): (&Control, usize), fan: &Fan, stalled: bool, selected: &mut Option<String>) -> (Look, Option<Rect>) {
         let p = pal(ui);
         let (angle, rpm) = self.spin[&ctl.id];
         let hit = Rect::from_center_size(seen.center(), seen.size().max(Vec2::splat(28.0)));
-        let resp = ui.interact(hit, Id::unique(("fan", &ctl.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        let label = &cfg.fans[&ctl.id].label;
+        let resp = ui.interact(hit, Id::unique(("fan", &ctl.id, copy)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let label = &fan.label;
+        let free = ctl.id.starts_with(FREE);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-        if resp.clicked() {
+        if resp.clicked() && !free {
             *selected = Some(ctl.id.clone());
         }
         let focus = resp.has_focus().then(|| hit.expand(3.0));
@@ -304,8 +333,12 @@ impl CaseView {
             on_signal: p.on_signal,
             hot: p.hot,
         };
+        if free {
+            resp.on_hover_text(label);
+            return (look, focus);
+        }
         let now = ctl.rpm.unwrap_or(0.0);
-        let s = if stalled { "не крутится, хотя должен".to_string() } else if now < 1.0 { "стоит".into() } else { format!("{now:.0} об/мин") };
+        let s = if fan.blind { "обороты плате не видны".to_string() } else if stalled { "не крутится, хотя должен".to_string() } else if now < 1.0 { "стоит".into() } else { format!("{now:.0} об/мин") };
         resp.on_hover_text(format!("{label}\n{s}, {:.0}%", ctl.value.unwrap_or(0.0)));
         (look, focus)
     }

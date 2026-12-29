@@ -104,10 +104,11 @@ impl Desk {
                 gpu_load: (gw / 2.2).min(100.0),
                 cpu_w: Some(cw + self.burst * 1.5 + noise),
                 gpu_w: Some(gw),
+                disk: None,
             };
             for i in 0..3 {
                 let place = [if self.pc.unnamed { Place::Rear } else { Place::Cpu }, Place::Gpu, Place::Front][i];
-                let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: self.pc.can_stop || i == 1, seen: true, avoid: None, trim: 0.0 };
+                let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: self.pc.can_stop || i == 1, seen: true, avoid: None, trim: 0.0, blind: false, count: 1 };
                 let ctx = Ctx { smart: &self.smart, fan: &fan, inp: &inp, frame: &Frame::default(), limits: self.limits, dt: 1.0, help: false, learn: true, taken: false };
                 let was = self.st[i].panicking();
                 let out = self.st[i].step(&self.mode, &mut self.mem[i], &ctx);
@@ -237,4 +238,48 @@ fn hard_conditions_stay_safe() {
     }
     let s = Desk::new(Pc { dust: 1.7, ..PC }, 1).with_mode(Mode::Fixed(25.0)).go(3600, waves);
     assert!(s.panics < 4 && s.cpu_max < 88.0, "{s:?}");
+}
+
+/// Цель не достать и на пределе: регулятор находит обороты тише, а теплее почти не становится.
+#[test]
+fn useless_speed_is_dropped() {
+    let pc = Pc { room: 34.0, ..PC };
+    let mut d = Desk::new(pc, 1);
+    d.go(1800, |_| GAME);
+    let s = d.go(1800, |_| GAME);
+    let mut full = Desk::new(pc, 1).with_mode(Mode::Fixed(80.0));
+    full.go(1800, |_| GAME);
+    let f = full.go(1800, |_| GAME);
+    assert!(s.avg[0] < 72.0 && s.cpu_avg < f.cpu_avg + 3.0 && s.travel[0] < 6.0, "{s:?} против {f:?}");
+}
+
+/// Бой, меню, загрузка: обороты стоят почти ровно, а средний шум не растёт.
+#[test]
+fn waves_in_a_game_do_not_pump_the_fans() {
+    for (preset, loud) in [(0, 30.0), (1, 42.0), (2, 80.0)] {
+        let mut d = Desk::new(PC, preset);
+        d.go(1800, waves);
+        let s = d.go(3600, waves);
+        assert!(s.travel[0] < 6.0 && s.avg[0] < loud && s.panics == 0, "пресет {preset}: {s:?}");
+        assert!(s.cpu_max < Preset::builtin()[preset].smart.target + 9.0, "пресет {preset}: {s:?}");
+    }
+}
+
+/// Накопитель перегрелся в простое: корпусный помогает, кулер процессора ни при чём.
+#[test]
+fn hot_drive_calls_case_fans() {
+    let smart = Preset::builtin()[1].smart;
+    let run = |place, disk| {
+        let (mut st, mut mem) = (FanState::default(), Learned::default());
+        let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: true, seen: true, avoid: None, trim: 0.0, blind: false, count: 1 };
+        let inp = Inputs { cpu: Some(42.0), cpu_w: Some(25.0), disk: Some(disk), ..Default::default() };
+        let mut out = None;
+        for _ in 0..200 {
+            out = st.step(&Mode::Smart, &mut mem, &Ctx { smart: &smart, fan: &fan, inp: &inp, frame: &Frame::default(), limits: Limits { cpu: 88.0, gpu: 86.0 }, dt: 1.0, help: false, learn: true, taken: false });
+        }
+        (out.unwrap(), st.why)
+    };
+    let (hot, why) = run(Place::Rear, 78.0);
+    assert!(hot > 55.0 && why == Why::Disk, "{hot} {why:?}");
+    assert_eq!((run(Place::Rear, 50.0).0, run(Place::Cpu, 78.0).0), (0.0, 0.0));
 }

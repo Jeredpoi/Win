@@ -144,9 +144,18 @@ pub struct Fan {
     /// Насколько быстрее или тише остальных крутить его в умном режиме, в процентах.
     #[serde(default)]
     pub trim: f32,
+    /// Вентилятор есть, но плата не видит его обороты: так бывает с разветвителем.
+    #[serde(default)]
+    pub blind: bool,
+    /// Сколько вентиляторов на одном разъёме или канале карты. Ноль значит один.
+    #[serde(default)]
+    pub count: u8,
 }
 
 impl Fan {
+    pub fn count(&self) -> usize {
+        self.count.clamp(1, 3) as usize
+    }
     /// Ниже этого вентилятор не опускаем, пока он должен крутиться.
     pub fn low(&self) -> f32 {
         self.min.max(match self.place {
@@ -240,6 +249,8 @@ pub struct Config {
     pub night: Night,
     /// Человек ответил, что кулера процессора среди вентиляторов нет.
     pub no_cpu_fan: bool,
+    /// Передние вентиляторы, которые питаются мимо платы: только рисуем.
+    pub front_free: u8,
     /// Подсказки первого запуска, на которые человек ответил «не надо».
     pub skipped: Vec<String>,
     pub eco: EcoMode,
@@ -269,6 +280,7 @@ impl Default for Config {
             app_rules: vec![],
             night: Night::default(),
             no_cpu_fan: false,
+            front_free: 0,
             skipped: vec![],
             eco: EcoMode::Off,
             eco_custom: Eco::default(),
@@ -316,6 +328,15 @@ impl Config {
             }
             f.place = Place::Cpu;
             f.can_stop = false;
+        }
+    }
+
+    /// На видеокарте `n` вентиляторов, а каналов бывает меньше: крайние обычно сидят на одном.
+    pub fn set_card_fans(&mut self, ids: &[String], n: usize) {
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(f) = self.fans.get_mut(id) {
+                f.count = (n / ids.len() + (i < n % ids.len()) as usize).max(1) as u8;
+            }
         }
     }
 
@@ -428,7 +449,9 @@ impl Config {
     /// Заводит карточку для нового вентилятора: понятное имя и вероятное место в корпусе.
     pub fn meet(&mut self, c: &Control) {
         if let Some(f) = self.fans.get_mut(&c.id) {
-            f.seen |= c.rpm.unwrap_or(0.0) > 50.0;
+            if c.rpm.unwrap_or(0.0) > 50.0 {
+                (f.seen, f.blind) = (true, false);
+            }
             return;
         }
         let low = c.name.to_lowercase();
@@ -468,6 +491,8 @@ impl Config {
                 seen: c.rpm.unwrap_or(0.0) > 50.0 || place == Place::Gpu,
                 avoid: None,
                 trim: 0.0,
+                blind: false,
+                count: 1,
             },
         );
     }
@@ -476,6 +501,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_fans_are_split_between_channels() {
+        let mut c = Config::default();
+        let ids = ["g1".to_string(), "g2".to_string()];
+        for id in &ids {
+            c.meet(&Control { id: id.clone(), name: "GPU Fan".into(), hw_type: "GpuNvidia".into(), ..Default::default() });
+        }
+        let mut split = |k: usize, n| {
+            c.set_card_fans(&ids[..k], n);
+            [c.fans["g1"].count, c.fans["g2"].count]
+        };
+        assert_eq!((split(2, 3), split(2, 2), split(2, 1)), ([2, 1], [1, 1], [1, 1]));
+        assert_eq!(split(1, 3)[0], 3);
+    }
 
     #[test]
     fn limits_follow_the_chip() {
@@ -555,7 +595,7 @@ mod tests {
         let mut c = Config::default();
         c.presets[0].smart = Smart { target: 900.0, min: -5.0, max: 700.0, response: 9.0, air: 7.0 };
         c.presets[0].fans.insert("a".into(), Mode::Fixed(-40.0));
-        let f = Fan { label: "12".into(), place: Place::Rear, min: 400.0, max_rpm: None, can_stop: false, seen: true, avoid: Some((60.0, 20.0)), trim: 0.0 };
+        let f = Fan { label: "12".into(), place: Place::Rear, min: 400.0, max_rpm: None, can_stop: false, seen: true, avoid: Some((60.0, 20.0)), trim: 0.0, blind: false, count: 1 };
         c.fans = [("a".to_string(), f.clone()), ("b".to_string(), f)].into();
         let c = c.repaired();
         assert_eq!(c.presets[0].smart, Smart { target: 90.0, min: 0.0, max: 100.0, response: 1.0, air: 1.0 });

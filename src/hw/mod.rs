@@ -73,6 +73,29 @@ impl Frame {
             .reduce(f32::max)
     }
 
+    /// Температура карты с учётом горячей точки и памяти, приведённая к шкале ядра.
+    /// Ядро бывает холодным, когда память уже у предела: обычные программы этого не видят.
+    pub fn gpu_worry(&self) -> Option<f32> {
+        let core = self.gpu_temp()?;
+        let hot = self.temps().filter(|(s, _)| self.main_gpu(&s.hw, &s.hw_type)).filter_map(|(s, v)| {
+            let edge = if s.name.contains("Hot Spot") {
+                104.0
+            } else if s.name.contains("Memory") {
+                108.0
+            } else {
+                return None;
+            };
+            Some(86.0 - (edge - v) * 1.35)
+        });
+        Some(hot.fold(core, f32::max))
+    }
+
+    /// Самый горячий накопитель. Паспортные пределы, которые диск сообщает рядом, не считаем.
+    pub fn disk_temp(&self) -> Option<f32> {
+        let limit = |s: &Sensor| ["Warning", "Critical", "Limit"].iter().any(|w| s.name.contains(w));
+        self.temps().filter(|(s, _)| s.hw_type == "Storage" && !limit(s)).map(|(_, v)| v).filter(|v| *v < 100.0).reduce(f32::max)
+    }
+
     pub fn cpu_load(&self) -> Option<f32> {
         self.sensors.iter().find(|s| s.hw_type == "Cpu" && s.kind == "Load" && s.name == "CPU Total").and_then(|s| s.value)
     }
@@ -170,5 +193,21 @@ mod tests {
         f.sensors[0].hw_type = "GpuIntel".into();
         f.controls.clear();
         assert_eq!(f.gpu_temp(), Some(88.0));
+    }
+}
+
+#[cfg(test)]
+mod heat {
+    use super::*;
+
+    #[test]
+    fn card_memory_and_drive_are_noticed() {
+        let t = |ty: &str, name: &str, v| Sensor { name: name.into(), hw: ty.into(), hw_type: ty.into(), kind: "Temperature".into(), value: Some(v), ..Default::default() };
+        let f = |hot, mem| Frame { sensors: vec![t("GpuNvidia", "GPU Core", 62.0), t("GpuNvidia", "GPU Hot Spot", hot), t("GpuNvidia", "GPU Memory Junction", mem)], ..Default::default() };
+        // Обычная разница с ядром ничего не меняет, у предела памяти карта считается горячей.
+        assert_eq!(f(76.0, 80.0).gpu_worry(), Some(62.0));
+        assert!(f(76.0, 104.0).gpu_worry().unwrap() > 79.0 && f(100.0, 70.0).gpu_worry().unwrap() > 79.0);
+        let d = Frame { sensors: vec![t("Storage", "Temperature", 51.0), t("Storage", "Warning Temperature", 82.0), t("Storage", "Critical Temperature", 85.0)], ..Default::default() };
+        assert_eq!(d.disk_temp(), Some(51.0));
     }
 }

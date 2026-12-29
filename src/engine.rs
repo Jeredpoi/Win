@@ -458,7 +458,7 @@ impl Worker {
             }
             // Раскрутка испортила бы замер.
             Cmd::Spin(_) if self.calib.is_some() => self.note("Сейчас идёт проверка, раскрутить можно после неё", false),
-            Cmd::Spin(fan) => self.spin = Some((fan, Instant::now() + Duration::from_secs(7))),
+            Cmd::Spin(fan) => self.spin = Some((fan, Instant::now() + Duration::from_secs(8))),
             Cmd::RestartSensors => {
                 self.sent.clear();
                 self.hw.restart();
@@ -623,6 +623,7 @@ impl Worker {
                 g.live.inputs.gpu = f.gpu_temp();
                 g.live.inputs.cpu_w = f.cpu_power();
                 g.live.inputs.gpu_w = f.gpu_power();
+                g.live.inputs.disk = f.disk_temp();
                 if let Some(l) = f.cpu_load() {
                     g.live.inputs.cpu_load = l;
                 }
@@ -633,6 +634,7 @@ impl Worker {
                 g.live.inputs.gpu = None;
                 g.live.inputs.cpu_w = None;
                 g.live.inputs.gpu_w = None;
+                g.live.inputs.disk = None;
             }
             g.cfg.clone()
         };
@@ -670,6 +672,9 @@ impl Worker {
             self.beat.clear();
         }
         self.run_trial(&inputs, limits, got.then_some(dt), stale);
+        // Регулятору карта видна вместе с памятью и горячей точкой, на экране остаётся ядро.
+        let guarded = Inputs { gpu: inputs.gpu.map(|t| frame.gpu_worry().map_or(t, |w| w.max(t))), ..inputs };
+        let hidden = guarded.gpu.zip(inputs.gpu).is_some_and(|(w, t)| w > t + 1.0 && inputs.cpu.is_none_or(|c| w > c));
         self.spin.take_if(|s| Instant::now() > s.1);
         let mut critical = false;
         let mut why = HashMap::new();
@@ -697,7 +702,7 @@ impl Worker {
                 let ctx = Ctx {
                     smart: &preset.smart,
                     fan: &tuned,
-                    inp: &inputs,
+                    inp: &guarded,
                     frame: &frame,
                     limits,
                     dt,
@@ -708,6 +713,9 @@ impl Worker {
                 let mut want = st.step(mode, mem, &ctx);
                 critical |= st.panicking();
                 let mut reason = st.why;
+                if hidden && matches!(reason, Why::Chasing | Why::Ahead | Why::Ceiling | Why::Enough) && !matches!(fan.place, Place::Cpu | Place::Pump) {
+                    reason = Why::Memory;
+                }
                 if bios_lost && want.is_none() && !c.is_gpu() {
                     want = Some(60f32.max(fan.low()));
                     reason = Why::NoBios;
@@ -721,7 +729,7 @@ impl Worker {
                 }
                 why.insert(c.id.clone(), (reason, mem.known()));
 
-                let should_spin = want.is_some_and(|w| w > 0.0) && fan.seen && !c.is_gpu() && calib.is_none();
+                let should_spin = want.is_some_and(|w| w > 0.0) && fan.seen && !fan.blind && !c.is_gpu() && calib.is_none();
                 let t = self.stall.entry(c.id.clone()).or_default();
                 *t = if should_spin && c.rpm == Some(0.0) { *t + dt } else { 0.0 };
                 if !should_spin {
@@ -753,7 +761,9 @@ impl Worker {
                     }
                 }
                 if spinning {
-                    want = Some(100.0);
+                    // Без датчика и на полном ходу разгона не заметить: сначала быстро, потом медленно.
+                    let slow = (!fan.seen || fan.blind) && self.spin.as_ref().is_some_and(|s| s.1.saturating_duration_since(Instant::now()) < Duration::from_secs(4));
+                    want = Some(if slow && !st.panicking() { fan.low() } else { 100.0 });
                 }
                 if let Some(p) = forced.filter(|_| !st.panicking()) {
                     want = Some(p.max(fan.low()));
@@ -898,7 +908,7 @@ impl Worker {
                 _ => 0,
             };
             let fans = g.live.frame.controls.iter().filter_map(|c| g.cfg.fans.get(&c.id).map(|f| (c, f)));
-            fans.filter(|(_, f)| f.seen && f.place != Place::Pump).map(|(c, f)| (rank(f.place), c.id.clone())).collect()
+            fans.filter(|(_, f)| f.seen && !f.blind && f.place != Place::Pump).map(|(c, f)| (rank(f.place), c.id.clone())).collect()
         };
         list.sort_by_key(|x| x.0);
         if list.is_empty() {
@@ -1364,5 +1374,29 @@ mod tests {
         assert!((a - b).abs() * 14.0 > 45.0, "{a} {b}");
         // В настройки сдвиг не попадает, а новый пресет начинает с нуля.
         assert_eq!(w.e.lock().cfg.fans["b"].trim, 0.0);
+    }
+
+    #[test]
+    fn unseen_header_is_shown_fast_then_slow() {
+        let (mut w, hw) = bench(&[("cpu", 10.0, 1500.0), ("hub", 10.0, 0.0)], "balance");
+        go(&mut w, 3);
+        w.e.lock().cfg.set_cpu_fan("cpu");
+        w.command(Cmd::Spin("hub".into()));
+        go(&mut w, 1);
+        assert_eq!(now(&hw, "hub"), Some(100.0));
+        w.spin = Some(("hub".into(), Instant::now() + Duration::from_secs(3)));
+        go(&mut w, 1);
+        assert_eq!(now(&hw, "hub"), Some(20.0));
+        w.spin = None;
+        // Человек узнал его: ноль оборотов у такого не поломка.
+        {
+            let mut g = w.e.lock();
+            let f = g.cfg.fans.get_mut("hub").unwrap();
+            (f.seen, f.blind) = (true, true);
+        }
+        go(&mut w, 60);
+        assert!(w.e.lock().live.stalled.is_empty() && now(&hw, "hub").is_some_and(|p| p < 100.0));
+        w.command(Cmd::CalibrateAll);
+        assert_eq!(w.queue.as_ref().map(|q| q.total), Some(1));
     }
 }
