@@ -38,6 +38,8 @@ pub struct Frame {
     pub sensors: Vec<Sensor>,
     pub controls: Vec<Control>,
     pub error: Option<String>,
+    /// Прошлый помощник упал, не вернув вентиляторы платы: BIOS получит их только после перезагрузки.
+    pub lost: bool,
 }
 
 impl Frame {
