@@ -8,12 +8,23 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Power::*;
+use windows_sys::Win32::System::RemoteDesktop::*;
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE};
 use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_SETMOUSE, SendMessageTimeoutW, SystemParametersInfoW, WM_SETTINGCHANGE,
+};
 use windows_sys::core::GUID;
 use winreg::enums::*;
 use winreg::{RegKey, RegValue};
@@ -111,18 +122,29 @@ pub fn set_plan(guid: &str) -> Res<()> {
 
 pub fn power(a: PowerAction, seconds: u32) -> Res<()> {
     let t = seconds.to_string();
+    let plan = |how: &str| match system("shutdown.exe").args([how, "/t", &t]).output() {
+        Ok(o) if o.status.code() == Some(1190) => Err("Выключение уже назначено. Сначала отмените таймер".into()),
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("Windows отказала, код {}", o.status.code().unwrap_or(-1))),
+        Err(e) => Err(e.to_string()),
+    };
     match a {
         PowerAction::Lock => (unsafe { LockWorkStation() } != 0).then_some(()).ok_or_else(last_error),
         PowerAction::Sleep => {
             std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });
             Ok(())
         }
-        PowerAction::Restart => run(system("shutdown.exe").args(["/r", "/t", &t])),
-        PowerAction::Shutdown => run(system("shutdown.exe").args(["/s", "/t", &t])),
+        PowerAction::Restart => plan("/r"),
+        PowerAction::Shutdown => plan("/s"),
     }
 }
 pub fn cancel_power() -> Res<()> {
-    run(system("shutdown.exe").arg("/a"))
+    match system("shutdown.exe").arg("/a").output() {
+        Ok(o) if o.status.code() == Some(1116) => Err("Таймер не стоит, отменять нечего".into()),
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("Windows отказала, код {}", o.status.code().unwrap_or(-1))),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 // ---- Автозапуск программ
@@ -253,12 +275,24 @@ pub fn run_service(name: &str, on: bool) -> Res<()> {
     if !on && service_is_vital(name) {
         return Err("Эта служба нужна самой Windows".into());
     }
-    let h = open_service(&scm(SC_MANAGER_CONNECT)?, name, if on { SERVICE_START } else { SERVICE_STOP })?;
+    let h = open_service(&scm(SC_MANAGER_CONNECT)?, name, SERVICE_QUERY_STATUS | if on { SERVICE_START } else { SERVICE_STOP })?;
     let mut st = SERVICE_STATUS::default();
     let ok = unsafe { if on { StartServiceW(h.0, 0, null()) } else { ControlService(h.0, SERVICE_CONTROL_STOP, &mut st) } };
-    // Службе нужно мгновение, чтобы сменить состояние до перечитывания списка.
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    (ok != 0).then_some(()).ok_or_else(last_error)
+    if ok == 0 {
+        return Err(last_error());
+    }
+    // Ждём, пока служба сменит состояние, иначе список покажет старое.
+    let want = if on { SERVICE_RUNNING } else { SERVICE_STOPPED };
+    for _ in 0..50 {
+        if unsafe { QueryServiceStatus(h.0, &mut st) } == 0 || st.dwCurrentState == want {
+            return Ok(());
+        }
+        if on && st.dwCurrentState == SERVICE_STOPPED {
+            return Err("Служба запустилась и сразу остановилась".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err("Служба не ответила за 10 секунд".into())
 }
 
 pub fn set_service_start(name: &str, start: Start) -> Res<()> {
@@ -290,7 +324,7 @@ pub fn programs() -> Vec<Program> {
             let s = |n: &str| k.get_value::<String, _>(n).unwrap_or_default();
             let d = |n: &str| k.get_value::<u32, _>(n).unwrap_or(0);
             let (name, uninstall) = (s("DisplayName"), s("UninstallString"));
-            if name.is_empty() || uninstall.is_empty() || d("SystemComponent") == 1 || !s("ParentKeyName").is_empty() {
+            if name.is_empty() || uninstall.is_empty() || d("SystemComponent") == 1 || d("NoRemove") == 1 || !s("ParentKeyName").is_empty() {
                 continue;
             }
             // Для MSI в реестре часто записан /I, то есть «изменить», а не «удалить».
@@ -305,8 +339,32 @@ pub fn programs() -> Vec<Program> {
     out
 }
 
+/// Без cmd: он спотыкается о пробелы в пути без кавычек, а ошибку в скрытом окне никто не увидит.
 pub fn uninstall(p: &Program) -> Res<()> {
-    system("cmd.exe").raw_arg(format!("/D /S /C \"{}\"", p.uninstall)).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let line = expand(&p.uninstall);
+    let (exe, args) = split_command(&line, |s| std::path::Path::new(s).is_file());
+    let mut c = if exe.contains(['\\', '/']) {
+        Command::new(&exe)
+    } else {
+        system(if exe.contains('.') { exe.clone() } else { format!("{exe}.exe") }.as_str())
+    };
+    if let Some(d) = std::path::Path::new(&exe).parent().filter(|d| d.is_dir()) {
+        c.current_dir(d);
+    }
+    c.raw_arg(args).spawn().map(|_| ()).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("Установщик этой программы пропал: {exe}"),
+        _ => format!("Установщик не запустился: {e}"),
+    })
+}
+
+/// Подставляет %ProgramFiles% и подобное.
+fn expand(s: &str) -> String {
+    let (s, mut out) = (wide(s), vec![0u16; 32768]);
+    let n = unsafe { ExpandEnvironmentStringsW(s.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+    if n == 0 { from_slice(&s) } else { from_slice(&out) }
+}
+fn from_slice(s: &[u16]) -> String {
+    String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or_default())
 }
 
 // ---- Процессы
@@ -324,6 +382,24 @@ pub fn set_priority(pid: u32, p: Priority) -> Res<()> {
         }
         let ok = SetPriorityClass(h, class);
         let res = (ok != 0).then_some(()).ok_or_else(last_error);
+        CloseHandle(h);
+        res
+    }
+}
+
+/// Завершает процесс, если без него Windows проживёт.
+pub fn kill(pid: u32) -> Res<()> {
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return Err(last_error());
+        }
+        let mut critical = 0;
+        let res = if IsProcessCritical(h, &mut critical) != 0 && critical != 0 {
+            Err("без него Windows упадёт в синий экран".into())
+        } else {
+            (TerminateProcess(h, 1) != 0).then_some(()).ok_or_else(last_error)
+        };
         CloseHandle(h);
         res
     }
@@ -350,7 +426,8 @@ fn route_ip() -> Option<String> {
 pub fn dns_adapters() -> Vec<dns::Adapter> {
     let Ok(root) = hive(true).open_subkey(TCPIP) else { return vec![] };
     let route = route_ip();
-    let mut out = vec![];
+    let v6 = ipv6_dns();
+    let mut out: Vec<dns::Adapter> = vec![];
     for guid in root.enum_keys().flatten() {
         let (Some(g), Ok(k)) = (parse_guid(&guid), root.open_subkey(&guid)) else { continue };
         let s = |n: &str| k.get_value::<String, _>(n).unwrap_or_default();
@@ -370,8 +447,45 @@ pub fn dns_adapters() -> Vec<dns::Adapter> {
             continue;
         }
         let list = |n: &str| dns::parse_list(&s(n));
+        let v6 = v6.iter().any(|g| g.eq_ignore_ascii_case(&guid));
         let set = dns::Saved { servers: list("NameServer"), profile: list("ProfileNameServer"), guid };
-        out.push(dns::Adapter { set, dhcp: list("DhcpNameServer"), main });
+        out.push(dns::Adapter { set, dhcp: list("DhcpNameServer"), main, vpn: false, v6 });
+    }
+    let vpn = route.is_some() && out.iter().all(|a| !a.main);
+    out.iter_mut().for_each(|a| a.vpn = vpn);
+    out
+}
+
+/// Номера карт, которым выдан DNS по IPv6. Заглушки fec0:: Windows подставляет сама, они не в счёт.
+fn ipv6_dns() -> Vec<String> {
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    // u64 ради выравнивания структур.
+    let mut buf = vec![0u64; 4096];
+    let mut out = vec![];
+    unsafe {
+        for _ in 0..3 {
+            let mut n = (buf.len() * 8) as u32;
+            match GetAdaptersAddresses(AF_INET6 as u32, flags, null(), buf.as_mut_ptr().cast(), &mut n) {
+                ERROR_SUCCESS => break,
+                ERROR_BUFFER_OVERFLOW => buf = vec![0; n as usize / 8 + 512],
+                _ => return out,
+            }
+        }
+        let mut a = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !a.is_null() {
+            let mut d = (*a).FirstDnsServerAddress;
+            while !d.is_null() {
+                let s = (*d).Address.lpSockaddr;
+                if !s.is_null() && (*s).sa_family == AF_INET6 {
+                    let ip = (*s.cast::<SOCKADDR_IN6>()).sin6_addr.u.Byte;
+                    if ip[..2] != [0xFE, 0xC0] {
+                        out.push(std::ffi::CStr::from_ptr((*a).AdapterName.cast()).to_string_lossy().into());
+                    }
+                }
+                d = (*d).Next;
+            }
+            a = (*a).Next;
+        }
     }
     out
 }
@@ -451,7 +565,31 @@ pub fn set_tweak(i: usize, on: bool) -> Res<()> {
         };
         r.map_err(|e| e.to_string())?;
     }
+    tell_windows(TWEAKS[i].writes);
     Ok(())
+}
+
+/// Без этого панель задач, Проводник и мышь узнают о переменах только после повторного входа.
+fn tell_windows(writes: &[Write]) {
+    let has = |s: &str| writes.iter().any(|w| w.path.ends_with(s));
+    let shout = |topic: &str| {
+        let t = wide(topic);
+        let mut out = 0;
+        unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, t.as_ptr() as isize, SMTO_ABORTIFHUNG, 300, &mut out) };
+    };
+    if has("Personalize") {
+        shout("ImmersiveColorSet");
+    }
+    if has("Explorer\\Advanced") {
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
+        shout("Policy");
+    }
+    if has("Mouse") {
+        let k = root(Root::User).open_subkey(r"Control Panel\Mouse");
+        let n = |s: &str| k.as_ref().ok().and_then(|k| k.get_value::<String, _>(s).ok()?.parse::<i32>().ok()).unwrap_or(0);
+        let mut v = [n("MouseThreshold1"), n("MouseThreshold2"), n("MouseSpeed")];
+        unsafe { SystemParametersInfoW(SPI_SETMOUSE, 0, v.as_mut_ptr().cast(), 0) };
+    }
 }
 
 // ---- Экран
@@ -467,12 +605,15 @@ pub fn refresh_rates() -> (u32, Vec<u32>) {
         .map_while(devmode)
         .filter(|d| (d.dmPelsWidth, d.dmPelsHeight, d.dmBitsPerPel) == (cur.dmPelsWidth, cur.dmPelsHeight, cur.dmBitsPerPel))
         .map(|d| d.dmDisplayFrequency)
+        // 0 и 1 значат «как решит драйвер».
+        .filter(|hz| *hz > 1)
         .collect();
     v.sort();
     v.dedup();
     (cur.dmDisplayFrequency, v)
 }
-pub fn set_refresh_rate(hz: u32) -> Res<()> {
+/// `keep` записывает частоту насовсем, иначе она живёт до перезагрузки.
+pub fn set_refresh_rate(hz: u32, keep: bool) -> Res<()> {
     let mut d = devmode(ENUM_CURRENT_SETTINGS).ok_or("Экран не найден")?;
     d.dmDisplayFrequency = hz;
     d.dmFields = DM_DISPLAYFREQUENCY | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
@@ -480,7 +621,7 @@ pub fn set_refresh_rate(hz: u32) -> Res<()> {
         if ChangeDisplaySettingsW(&d, CDS_TEST) != DISP_CHANGE_SUCCESSFUL {
             return Err(format!("Монитор не принимает {hz} Гц"));
         }
-        if ChangeDisplaySettingsW(&d, CDS_UPDATEREGISTRY) != DISP_CHANGE_SUCCESSFUL {
+        if ChangeDisplaySettingsW(&d, if keep { CDS_UPDATEREGISTRY } else { 0 }) != DISP_CHANGE_SUCCESSFUL {
             return Err("Windows не сменила частоту".into());
         }
     }
@@ -503,43 +644,60 @@ pub fn empty_recycle_bin() -> Res<()> {
 
 // ---- Своё
 
-const TASK: &str = "Tyaga";
-
-pub fn autostart() -> bool {
-    system("schtasks.exe").args(["/query", "/tn", TASK]).output().is_ok_and(|o| o.status.success())
-}
-/// Через Планировщик: обычный автозапуск не умеет права администратора без вопроса UAC.
-pub fn set_autostart(on: bool) -> Res<()> {
-    if !on {
-        return run(system("schtasks.exe").args(["/delete", "/tn", TASK, "/f"]));
+/// Номер пользователя в Windows. В отличие от имени он не меняется при переименовании.
+pub(super) fn user_sid() -> Res<String> {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(last_error());
+        }
+        let (mut buf, mut n) = ([0u64; 32], 0);
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size_of_val(&buf) as u32, &mut n);
+        let err = last_error();
+        CloseHandle(token);
+        let mut p = null_mut();
+        if ok == 0 || ConvertSidToStringSidW((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut p) == 0 {
+            return Err(err);
+        }
+        let s = from_wide(p);
+        LocalFree(p.cast());
+        Ok(s)
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
-    let esc = exe.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
-    let user = user.replace('&', "&amp;");
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
-  <Principals><Principal id="A"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>5</Priority>
-  </Settings>
-  <Actions Context="A"><Exec><Command>{esc}</Command><Arguments>--tray</Arguments></Exec></Actions>
-</Task>"#
-    );
-    let dir = crate::config::Config::dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join("autostart.xml");
-    let bytes: Vec<u8> = std::iter::once(0xFEFF).chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
-    std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-    let r = run(system("schtasks.exe").args(["/create", "/tn", TASK, "/f", "/xml"]).arg(&file));
-    let _ = std::fs::remove_file(file);
-    r
+}
+
+/// Права администратора могли дать от имени другого человека: тогда задача ждала бы его входа, а не нашего.
+pub(super) fn same_user() -> bool {
+    let (mut p, mut n) = (null_mut(), 0);
+    let name = unsafe {
+        if WTSQuerySessionInformationW(null_mut(), WTS_CURRENT_SESSION, WTSUserName, &mut p, &mut n) == 0 {
+            return true;
+        }
+        let s = from_wide(p);
+        WTSFreeMemory(p.cast());
+        s.to_lowercase()
+    };
+    let me = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
+    name.is_empty() || me.is_empty() || name == me
+}
+
+pub(super) fn exe_place(exe: &std::path::Path) -> Option<autostart::Place> {
+    use autostart::Drive;
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let temp: Vec<PathBuf> = [env("LOCALAPPDATA").map(|d| d.join("Temp")), env("TEMP")].into_iter().flatten().filter(|t| t.is_absolute()).collect();
+    let downloads = unsafe {
+        let mut p = null_mut();
+        let r = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, null_mut(), &mut p);
+        let s = from_wide(p);
+        CoTaskMemFree(p.cast());
+        (r == 0 && !s.is_empty()).then(|| PathBuf::from(s))
+    };
+    let exe = exe.to_string_lossy();
+    let drive = match unsafe { GetDriveTypeW(wide(exe.get(..3).unwrap_or_default()).as_ptr()) } {
+        DRIVE_REMOTE => Drive::Network,
+        DRIVE_REMOVABLE | DRIVE_CDROM => Drive::Removable,
+        _ => Drive::Fixed,
+    };
+    autostart::place(&exe, &temp, downloads.as_deref(), drive)
 }
 
 /// Ставит подписанный драйвер PawnIO. winget сам сверяет хеш установщика.

@@ -316,8 +316,10 @@ impl Worker {
                 if p.start_time() != started || sys::process_is_vital(&name) {
                     return self.note(format!("{name} завершать нельзя"), true);
                 }
-                let ok = p.kill();
-                self.note(if ok { format!("{name} завершён") } else { format!("Windows не дала завершить {name}") }, !ok);
+                match sys::kill(pid) {
+                    Ok(()) => self.note(format!("{name} завершён"), false),
+                    Err(e) => self.note(format!("{name} не завершён: {e}"), true),
+                }
             }
             Cmd::Calibrate(fan) => {
                 // Помпу останавливать нельзя даже на секунды.

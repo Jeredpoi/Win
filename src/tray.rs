@@ -1,16 +1,35 @@
 //! Значок в трее и окно. Спрятанное окно eframe не перерисовывает, поэтому прячем и показываем сами.
 use crate::config::Config;
-use crate::engine::Engine;
+use crate::engine::{Engine, Live};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use std::ptr::null_mut;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static HWND_: AtomicIsize = AtomicIsize::new(0);
+/// Событие, которым вторая копия просит показать окно.
+pub static SHOW: AtomicIsize = AtomicIsize::new(0);
+/// Запустились в трей: eframe после первого кадра показывает окно всегда, и мы ему не даём.
+pub static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Выходим: новой копии уже нечего просить у старой, пусть дождётся конца и работает сама.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+struct State {
+    icon: TrayIcon,
+    items: Items,
+    tip: String,
+    ticks: u32,
+}
 
 thread_local! {
-    static ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
 pub fn hide_window() {
@@ -20,80 +39,181 @@ pub fn hide_window() {
 pub fn visible() -> bool {
     unsafe { IsWindowVisible(HWND_.load(Relaxed) as _) != 0 }
 }
-pub fn show_window(h: isize) {
+fn show_window() {
+    HIDDEN.store(false, Relaxed);
     unsafe {
-        let h = h as _;
+        let h = HWND_.load(Relaxed) as _;
         ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
         SetForegroundWindow(h);
     }
 }
 
-pub struct Tray {
-    names: Vec<(String, String)>,
+pub fn leave() {
+    LEAVING.store(true, Relaxed);
 }
 
-fn menu(cfg: &Config) -> Menu {
+/// Вернуть всё, что меняли, и выйти.
+fn quit() -> ! {
+    leave();
+    if let Some(e) = ENGINE.get() {
+        e.stop();
+    }
+    // Убираем значок сами, иначе он висит, пока по нему не проведут мышью.
+    STATE.with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            if let Some(s) = s.as_ref() {
+                let _ = s.icon.set_visible(false);
+            }
+            std::mem::forget(s.take());
+        }
+    });
+    std::process::exit(0);
+}
+
+unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
+    unsafe {
+        match msg {
+            WM_WINDOWPOSCHANGING if HIDDEN.load(Relaxed) => {
+                let p = &mut *(l as *mut WINDOWPOS);
+                if p.flags & SWP_SHOWWINDOW != 0 {
+                    p.flags = p.flags & !SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER;
+                }
+            }
+            // Второй путь, которым окно становится видимым: стиль целиком.
+            WM_STYLECHANGING if HIDDEN.load(Relaxed) && w as i32 == GWL_STYLE => (*(l as *mut STYLESTRUCT)).styleNew &= !WS_VISIBLE,
+            // Windows выключается или человек выходит. Без этого нас просто убьют, не дав вернуть вентиляторы и питание.
+            WM_ENDSESSION if w != 0 => quit(),
+            _ => {}
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+}
+
+type Items = Vec<(String, String, CheckMenuItem)>;
+
+fn menu(cfg: &Config) -> (Menu, Items) {
     let m = Menu::new();
     let _ = m.append(&MenuItem::with_id("open", "Открыть", true, None));
     let _ = m.append(&PredefinedMenuItem::separator());
+    let mut items = vec![];
     for p in &cfg.presets {
-        let _ = m.append(&MenuItem::with_id(format!("preset:{}", p.id), p.name.replace('&', "&&"), true, None));
+        let i = CheckMenuItem::with_id(format!("preset:{}", p.id), p.name.replace('&', "&&"), true, p.id == cfg.active, None);
+        let _ = m.append(&i);
+        items.push((p.id.clone(), p.name.clone(), i));
     }
     let _ = m.append(&PredefinedMenuItem::separator());
     let _ = m.append(&MenuItem::with_id("exit", "Выйти и вернуть вентиляторы BIOS", true, None));
-    m
+    (m, items)
 }
 
-fn names(cfg: &Config) -> Vec<(String, String)> {
-    cfg.presets.iter().map(|p| (p.id.clone(), p.name.clone())).collect()
+fn tip(cfg: &Config, live: &Live) -> String {
+    let name = cfg.preset(&live.preset).map_or("", |p| &p.name);
+    let mut s = format!("Тяга: {}", name.chars().take(40).collect::<String>());
+    if let crate::hw::Link::Failed(_) = live.link {
+        return s + "\nДатчики не отвечают";
+    }
+    for (name, t) in [("Процессор", live.inputs.cpu), ("Видеокарта", live.inputs.gpu)] {
+        if let Some(t) = t {
+            s += &format!("\n{name} {t:.0}°");
+        }
+    }
+    s
 }
+
+/// Приводит меню, подсказку и сам значок к настоящему положению дел.
+fn refresh() {
+    let Some(e) = ENGINE.get() else { return };
+    let (cfg, tip) = {
+        let g = e.lock();
+        (g.cfg.clone(), tip(&g.cfg, &g.live))
+    };
+    STATE.with(|s| {
+        let Ok(mut s) = s.try_borrow_mut() else { return };
+        let Some(s) = s.as_mut() else { return };
+        if !s.items.iter().map(|i| (&i.0, &i.1)).eq(cfg.presets.iter().map(|p| (&p.id, &p.name))) {
+            let (m, items) = menu(&cfg);
+            s.icon.set_menu(Some(Box::new(m)));
+            s.items = items;
+        }
+        for (id, _, i) in &s.items {
+            if i.is_checked() != (*id == cfg.active) {
+                i.set_checked(*id == cfg.active);
+            }
+        }
+        s.ticks += 1;
+        if s.tip == tip && s.ticks > 20 && s.ticks % 10 != 0 {
+            return;
+        }
+        // Сразу после входа Проводник бывает занят и теряет значок. Подсказку такому значку не поменять: ставим его заново.
+        if s.icon.set_tooltip(Some(&tip)).is_ok() {
+            s.tip = tip;
+        } else {
+            unsafe {
+                let restart = RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"));
+                SendMessageW(s.icon.window_handle(), restart, 0, 0);
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
+    if HIDDEN.load(Relaxed) && visible() {
+        hide_window();
+    }
+    refresh();
+}
+
+pub struct Tray;
 
 impl Tray {
     pub fn new(cc: &eframe::CreationContext<'_>, engine: Engine, cfg: &Config) -> Option<Self> {
-        use eframe::egui::ViewportCommand;
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let _ = ENGINE.set(engine.clone());
         if let Ok(h) = cc.window_handle()
             && let RawWindowHandle::Win32(w) = h.as_raw()
         {
             HWND_.store(w.hwnd.get(), Relaxed);
+            unsafe { SetWindowSubclass(w.hwnd.get() as _, Some(window_proc), 1, 0) };
         }
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let e = SHOW.load(Relaxed);
+            while e != 0 && !LEAVING.load(Relaxed) {
+                if unsafe { WaitForSingleObject(e as _, 300) } == WAIT_OBJECT_0 {
+                    show_window();
+                    ctx.request_repaint();
+                }
+            }
+            unsafe { CloseHandle(e as _) };
+        });
+
         let (rgba, size) = crate::icon();
-        let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu(cfg)))
-            .with_menu_on_left_click(false)
-            .with_tooltip("Тяга")
-            .with_icon(Icon::from_rgba(rgba, size, size).ok()?)
-            .build()
-            .ok()?;
-        ICON.with(|i| *i.borrow_mut() = Some(icon));
+        let (m, items) = menu(cfg);
+        let icon = Icon::from_rgba(rgba, size, size).ok().and_then(|i| {
+            TrayIconBuilder::new().with_menu(Box::new(m)).with_menu_on_left_click(false).with_tooltip("Тяга").with_icon(i).build().ok()
+        });
+        let Some(icon) = icon else {
+            // Без значка спрятанное окно было бы не достать.
+            HIDDEN.store(false, Relaxed);
+            return None;
+        };
+        STATE.with(|s| *s.borrow_mut() = Some(State { icon, items, tip: String::new(), ticks: 0 }));
+        unsafe { SetTimer(null_mut(), 0, 3000, Some(tick)) };
 
         let ctx = cc.egui_ctx.clone();
         TrayIconEvent::set_event_handler(Some(move |e| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                show_window(HWND_.load(Relaxed));
+                show_window();
                 ctx.request_repaint();
             }
         }));
         let ctx = cc.egui_ctx.clone();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| match e.id().as_ref() {
             "open" => {
-                show_window(HWND_.load(Relaxed));
+                show_window();
                 ctx.request_repaint();
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
-            "exit" => {
-                engine.stop();
-                // Убираем значок сами, иначе он висит, пока по нему не проведут мышью.
-                ICON.with(|i| {
-                    if let Ok(mut i) = i.try_borrow_mut() {
-                        if let Some(t) = i.as_ref() {
-                            let _ = t.set_visible(false);
-                        }
-                        std::mem::forget(i.take());
-                    }
-                });
-                std::process::exit(0);
-            }
+            "exit" => quit(),
             id => {
                 if let Some(p) = id.strip_prefix("preset:") {
                     let mut g = engine.lock();
@@ -101,21 +221,15 @@ impl Tray {
                         g.cfg.active = p.to_string();
                     }
                     drop(g);
+                    refresh();
                     ctx.request_repaint();
                 }
             }
         })));
-        Some(Self { names: names(cfg) })
+        Some(Self)
     }
 
-    pub fn sync(&mut self, cfg: &Config) {
-        if self.names != names(cfg) {
-            self.names = names(cfg);
-            ICON.with(|i| {
-                if let Some(t) = i.borrow().as_ref() {
-                    t.set_menu(Some(Box::new(menu(cfg))));
-                }
-            });
-        }
+    pub fn sync(&mut self) {
+        refresh();
     }
 }

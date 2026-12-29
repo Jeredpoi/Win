@@ -45,6 +45,14 @@ const NAV: [&[(Page, &str)]; 4] = [
     &[(Page::Rules, "Правила"), (Page::Settings, "Настройки")],
 ];
 
+/// Окно не спрятано в трей. Спрятанному анимация ни к чему.
+fn on_screen() -> bool {
+    #[cfg(windows)]
+    return crate::tray::visible();
+    #[cfg(not(windows))]
+    true
+}
+
 type Action = Box<dyn FnOnce(&mut App, &Context)>;
 
 struct Confirm {
@@ -314,7 +322,7 @@ impl eframe::App for App {
             }
             #[cfg(windows)]
             if let Some(t) = &mut self.tray {
-                t.sync(&self.cfg);
+                t.sync();
             }
             ctx.request_repaint();
         }
@@ -326,14 +334,18 @@ impl eframe::App for App {
                 crate::tray::hide_window();
             }
         }
+        if !on_screen() {
+            // Спрятанное окно eframe всё равно рисует, если его об этом просят. Не просим: покажут окно, тогда и нарисуем.
+            return;
+        }
         let awake = ctx.input(|i| i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false));
-        #[cfg(windows)]
-        let awake = awake && crate::tray::visible();
         let moving = self.page == Page::Cooling && self.cfg.animate && awake;
         ctx.request_repaint_after(if moving { Duration::from_millis(16) } else { Duration::from_millis(1000) });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(windows)]
+        crate::tray::leave();
         self.engine.stop();
     }
 }

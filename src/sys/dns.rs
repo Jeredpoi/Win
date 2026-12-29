@@ -333,6 +333,10 @@ pub struct Adapter {
     pub dhcp: Vec<Ipv4Addr>,
     /// Через эту карту идёт интернет.
     pub main: bool,
+    /// Интернет есть, но идёт мимо физических карт: через VPN.
+    pub vpn: bool,
+    /// Роутер выдал ещё и DNS по IPv6, а мы меняем только IPv4.
+    pub v6: bool,
 }
 
 impl Adapter {
@@ -367,6 +371,17 @@ pub fn now(net: &dyn Net) -> Now {
 }
 
 impl Now {
+    /// Почему после смены сайты всё равно могут спрашивать другой сервер.
+    pub fn caveat(&self) -> Option<&'static str> {
+        let a = self.adapter.as_ref()?;
+        if a.vpn {
+            Some("Сейчас интернет идёт через VPN, а у него свой DNS. Выбор ниже заработает, когда VPN выключен.")
+        } else if a.v6 {
+            Some("Роутер выдаёт ещё и DNS по IPv6, а здесь меняется обычный, для IPv4. Часть запросов Windows может отправлять по-старому.")
+        } else {
+            None
+        }
+    }
     /// Кого измерять: нынешний сервер, автоматический, если он другой, и все известные.
     pub fn servers(&self) -> Vec<Server> {
         let known = |v: &[Ipv4Addr]| v.first().is_none_or(|a| PROVIDERS.iter().any(|p| p.addrs.contains(a)));
@@ -492,7 +507,13 @@ impl Net for Real {
         } else {
             let tmp = f.with_extension("tmp");
             std::fs::create_dir_all(crate::config::Config::dir())
-                .and_then(|_| Ok(std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?))
+                .and_then(|_| {
+                    use std::io::Write;
+                    // Прежний DNS должен пережить и выключение света посреди смены.
+                    let mut f = std::fs::File::create(&tmp)?;
+                    f.write_all(&serde_json::to_vec_pretty(v)?)?;
+                    f.sync_all()
+                })
                 .and_then(|_| std::fs::rename(&tmp, &f))
         };
         r.map_err(|e| e.to_string())
@@ -505,7 +526,7 @@ pub struct Demo(Mutex<(Adapter, Vec<Saved>)>);
 impl Default for Demo {
     fn default() -> Self {
         let set = Saved { guid: "demo".into(), ..Default::default() };
-        Self(Mutex::new((Adapter { set, dhcp: vec![ip(192, 168, 1, 1)], main: true }, vec![])))
+        Self(Mutex::new((Adapter { set, dhcp: vec![ip(192, 168, 1, 1)], main: true, ..Default::default() }, vec![])))
     }
 }
 
@@ -724,6 +745,14 @@ mod tests {
             assert_eq!(sets(&f), was);
             assert!(f.load().is_empty());
         }
+    }
+
+    #[test]
+    fn vpn_and_ipv6_are_admitted() {
+        let n = |vpn, v6| Now { adapter: Some(Adapter { vpn, v6, ..Default::default() }), backup: vec![] };
+        assert!(n(true, true).caveat().unwrap().contains("VPN"));
+        assert!(n(false, true).caveat().unwrap().contains("IPv6"));
+        assert_eq!(n(false, false).caveat(), None);
     }
 
     #[test]

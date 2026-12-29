@@ -73,6 +73,10 @@ pub fn set_priority(_: u32, _: Priority) -> Res<()> {
     Err(DEMO.into())
 }
 
+pub fn kill(_: u32) -> Res<()> {
+    Err(DEMO.into())
+}
+
 pub fn flush_dns() -> Res<()> {
     Err(DEMO.into())
 }
@@ -94,8 +98,8 @@ pub fn set_tweak(i: usize, on: bool) -> Res<()> {
 pub fn refresh_rates() -> (u32, Vec<u32>) {
     (144, vec![60, 120, 144, 165])
 }
-pub fn set_refresh_rate(_: u32) -> Res<()> {
-    Err(DEMO.into())
+pub fn set_refresh_rate(_: u32, _: bool) -> Res<()> {
+    Ok(())
 }
 
 pub fn recycle_bin_bytes() -> u64 {
@@ -105,11 +109,19 @@ pub fn empty_recycle_bin() -> Res<()> {
     Err(DEMO.into())
 }
 
-pub fn autostart() -> bool {
-    false
+static AUTOSTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn autostart() -> autostart::Status {
+    if !AUTOSTART.load(std::sync::atomic::Ordering::Relaxed) {
+        return Default::default();
+    }
+    let exe = std::path::Path::new(r"C:\Tyaga\tyaga.exe");
+    let task = autostart::Task::read(&autostart::xml(exe, "S-1-5-21"), true, 0);
+    let last = autostart::Record { at: "2026-12-29 09:14:05".into(), secs: Some(8), ..Default::default() };
+    autostart::status(Some(&task), exe, Option::None, Some(&last))
 }
-pub fn set_autostart(_: bool) -> Res<()> {
-    Err(DEMO.into())
+pub fn set_autostart(on: bool) -> Res<()> {
+    AUTOSTART.store(on, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 pub fn install_driver() -> Res<()> {
     Err(DEMO.into())
