@@ -121,6 +121,8 @@ impl App {
             ui.label(RichText::new("Тяга").font(num(34.0)));
         });
         ui.add_space(12.0);
+        // Место под вырез занимаем заранее: он едет под надписями.
+        let slot = ui.painter().add(Shape::Noop);
         for group in NAV {
             for (page, name) in group {
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
@@ -131,7 +133,9 @@ impl App {
                 if on {
                     // Вырез в меню: выбранный пункт того же цвета, что и страница, и сливается с ней.
                     let tab = Rect::from_min_max(body.min, pos2(rect.right(), body.bottom()));
-                    ui.painter().rect_filled(tab, CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 }, p.panel);
+                    let top = ui.ctx().animate_value_with_time(Id::unique("nav-tab"), tab.top(), 0.15);
+                    let tab = tab.translate(vec2(0.0, top - tab.top()));
+                    ui.painter().set(slot, epaint::RectShape::filled(tab, CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 }, p.panel));
                 } else if r.hovered() {
                     ui.painter().rect_filled(body, 4.0, p.panel.gamma_multiply(0.45));
                 }
@@ -165,7 +169,7 @@ impl App {
             Link::Failed(e) => (e.clone(), false),
             Link::Starting => ("Ищу датчики и вентиляторы. Первый раз это занимает до минуты.".into(), false),
             Link::Ok if !self.live.frame.driver => {
-                ("Нет драйвера PawnIO: без него видна только видеокарта, а корпусными вентиляторами и кулером управлять нельзя.".into(), true)
+                ("Нужен драйвер PawnIO 2.1 или новее. Без него видна только видеокарта, а кулером и корпусными вентиляторами управлять нельзя.".into(), true)
             }
             Link::Ok if self.live.critical => {
                 ("Перегрев. Все вентиляторы на полном ходу, пока железо не остынет.".into(), false)
@@ -315,8 +319,10 @@ impl eframe::App for App {
             }
         }
         let awake = ctx.input(|i| i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false));
+        #[cfg(windows)]
+        let awake = awake && crate::tray::visible();
         let moving = self.page == Page::Cooling && self.cfg.animate && awake;
-        ctx.request_repaint_after(if moving { Duration::from_millis(33) } else { Duration::from_millis(1000) });
+        ctx.request_repaint_after(if moving { Duration::from_millis(16) } else { Duration::from_millis(1000) });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

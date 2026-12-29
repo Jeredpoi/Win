@@ -7,6 +7,7 @@ pub struct State {
     case: case::CaseView,
     selected: Option<String>,
     rename: Option<String>,
+    span: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,10 +37,12 @@ impl App {
                 });
             });
         let all = ui.available_rect_before_wrap();
-        let strip = 138.0;
+        let strip = 200.0;
         let (scheme, hist) = all.split_top_bottom_at_y(all.bottom() - strip);
         self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.cfg.animate);
-        charts::history(ui, hist.shrink2(vec2(18.0, 6.0)), &self.live.history);
+        let preset = self.cfg.preset(&self.live.preset);
+        let target = preset.filter(|p| p.default_mode == Mode::Smart || p.fans.values().any(|m| *m == Mode::Smart)).map(|p| p.smart.target);
+        charts::history(ui, hist.shrink2(vec2(20.0, 8.0)), &self.live, self.cooling.span.get_or_insert(300), target);
     }
 
     fn preset_bar(&mut self, ui: &mut Ui) {
@@ -91,11 +94,19 @@ impl App {
         ui.add(TextEdit::singleline(&mut fan.label).font(bold(20.0)).frame(Frame::NONE).desired_width(f32::INFINITY).char_limit(32))
             .on_hover_text("Нажмите, чтобы переименовать");
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
-        let rpm = ctl.rpm.unwrap_or(0.0);
+        let ease = |n: &str, v: f32| ui.ctx().animate_value_with_time(Id::unique((n, &id)), v, 0.8);
+        let (rpm, pct) = (ease("rpm", ctl.rpm.unwrap_or(0.0)), ease("pct", ctl.value.unwrap_or(0.0)));
         let g = ui.painter();
         let r = g.text(rect.left_center(), Align2::LEFT_CENTER, format!("{rpm:.0}"), num(62.0), p.ink);
         g.text(r.right_bottom() + vec2(8.0, -12.0), Align2::LEFT_BOTTOM, "об/мин", text(16.0), p.muted);
-        g.text(rect.right_center() + vec2(0.0, 9.0), Align2::RIGHT_CENTER, format!("{:.0}%", ctl.value.unwrap_or(0.0)), num(34.0), p.muted);
+        g.text(rect.right_center() + vec2(0.0, 9.0), Align2::RIGHT_CENTER, format!("{pct:.0}%"), num(34.0), p.muted);
+        let stalled = self.live.stalled.contains(&id);
+        let why = self.live.why.get(&id).copied();
+        if stalled {
+            ui.add(Label::new(RichText::new("Команда есть, а оборотов нет. Проверьте провод и не мешает ли что-то лопастям. Остальные вентиляторы работают чуть быстрее.").color(p.hot)).wrap());
+        } else if let Some((why, _)) = why {
+            ui.label(why.text());
+        }
         ui.add_space(6.0);
 
         let preset = &mut self.cfg.presets[pi];
@@ -124,19 +135,25 @@ impl App {
             }
             Mode::Fixed(v) => {
                 slide(ui, "Скорость", v, 0.0..=100.0, "%");
-                if *v < fan.min {
-                    hint(ui, format!("Ниже {:.0}% этот вентилятор останавливается, поэтому будет {:.0}%.", fan.min, fan.min));
+                if *v < fan.low() && !(*v < 1.0 && fan.can_stop) {
+                    hint(ui, format!("Меньше {:.0}% этому вентилятору не задаём, поэтому будет {:.0}%.", fan.low(), fan.low()));
                 }
             }
             Mode::Curve(c) => {
                 let t = self.live.inputs.pick(&c.source, fan.place, &self.live.frame);
-                charts::curve_editor(ui, &mut c.points, t.map(|t| (t, ctl.value.unwrap_or(0.0))), fan.min);
+                charts::curve_editor(ui, &mut c.points, t.map(|t| (t, ctl.value.unwrap_or(0.0))), fan.low());
                 hint(ui, "Двойной щелчок добавляет точку, правый удаляет.");
                 source_combo(ui, &mut c.source, fan.place, &self.live);
             }
             Mode::Smart => {
                 let s = &mut preset.smart;
-                hint(ui, "Держит температуру самыми низкими оборотами и разгоняется заранее, когда растёт нагрузка.");
+                hint(ui, "Держит температуру самыми низкими оборотами, разгоняется заранее и не дёргается на коротких скачках.");
+                if let Some((_, n)) = why {
+                    hint(ui, match n {
+                        0 => "Пока учится: запоминает, каких оборотов хватает при разной нагрузке.".to_string(),
+                        n => format!("Изучил {n} из 12 уровней нагрузки вашего ПК, на них встаёт сразу."),
+                    });
+                }
                 slide(ui, "Держать температуру", &mut s.target, 45.0..=85.0, "°");
                 slide(ui, "Не ниже", &mut s.min, 0.0..=60.0, "%");
                 slide(ui, "Не выше", &mut s.max, 30.0..=100.0, "%");
@@ -165,6 +182,7 @@ impl App {
                 ui.selectable_value(&mut fan.place, pl, pl.name());
             }
         });
+        let mut check = None;
         if fan.place != Place::Pump {
             ui.horizontal(|ui| {
                 toggle(ui, &mut fan.can_stop, "Можно останавливать");
@@ -181,17 +199,43 @@ impl App {
                 other => {
                     let text = match (fan.max_rpm, fan.min) {
                         (Some(m), lo) => format!("Крутится от {lo:.0}%, на полном ходу {m:.0} об/мин."),
-                        _ => "Узнайте, с какого процента он начинает крутиться. Займёт 40 секунд.".into(),
+                        _ => "Узнайте, с какого процента он начинает крутиться. Займёт около минуты.".into(),
                     };
                     hint(ui, text);
+                    if let Some(m) = fan.max_rpm.filter(|m| rpm > 100.0 && *m > rpm * 1.05) {
+                        hint(ui, format!("Сейчас примерно на {:.0} дБ тише, чем на полном ходу.", 50.0 * (m / rpm).log10()));
+                    }
                     let b = Button::new(if fan.max_rpm.is_some() { "Проверить заново" } else { "Проверить вентилятор" });
                     if ui.add_enabled(other.is_none(), b).clicked() {
-                        self.engine.send(Cmd::Calibrate(id.clone()));
+                        check = Some(fan.label.clone());
                     }
                 }
             }
+            let fan = self.cfg.fans.get_mut(&id).unwrap();
+            let mut on = fan.avoid.is_some();
+            ui.horizontal(|ui| {
+                if toggle(ui, &mut on, "Есть обороты, на которых он гудит").changed() {
+                    fan.avoid = on.then_some((40.0, 48.0));
+                }
+                ui.label("Гудит на некоторых оборотах");
+            });
+            if let Some((lo, hi)) = &mut fan.avoid {
+                slide(ui, "Гул начинается", lo, 20.0..=95.0, "%");
+                slide(ui, "Гул проходит", hi, 25.0..=100.0, "%");
+                *hi = hi.max(*lo + 3.0).min(100.0);
+                hint(ui, "Этот участок вентилятор будет проскакивать.");
+            }
         } else {
-            hint(ui, "Помпа никогда не опускается ниже 60%, иначе процессор перегреется.");
+            hint(ui, format!("Помпа не опускается ниже {:.0}%, иначе процессор перегреется.", fan.low()));
+        }
+        if let Some(label) = check {
+            let id = id.clone();
+            self.ask(
+                format!("Проверить «{label}»?"),
+                "Вентилятор разгонится и ненадолго остановится. Если к этому разъёму подключена помпа водяного охлаждения, нажмите «Отмена» и выберите в списке «Помпа СЖО».",
+                "Проверить",
+                move |app, _| app.engine.send(Cmd::Calibrate(id)),
+            );
         }
         self.empty_headers(ui);
         self.preset_tools(ui, pi);

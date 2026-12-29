@@ -131,6 +131,46 @@ pub struct Fan {
     pub avoid: Option<(f32, f32)>,
 }
 
+impl Fan {
+    /// Ниже этого вентилятор не опускаем, пока он должен крутиться.
+    pub fn low(&self) -> f32 {
+        self.min.max(match self.place {
+            Place::Pump => 60.0,
+            // Драйвер NVIDIA меньше не принимает.
+            Place::Gpu => 30.0,
+            // 20% гарантируют изготовители вентиляторов с управлением PWM.
+            _ => 20.0,
+        })
+    }
+}
+
+/// Температуры, при которых всё включается на полный ход.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    pub cpu: f32,
+    pub gpu: f32,
+}
+
+impl Limits {
+    /// У каждого поколения свой потолок: Ryzen 7000 X3D сбрасывает частоты на 89°, обычный Ryzen 7000 по задумке живёт на 95°.
+    pub fn for_cpu(name: &str) -> Self {
+        let n = name.to_uppercase();
+        let model = |c: char| n.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.len() >= 4 && w.starts_with(c) && w[..4].bytes().all(|b| b.is_ascii_digit()));
+        let cpu = if n.contains("INTEL") {
+            96.0
+        } else if n.contains("X3D") && !model('9') {
+            86.0
+        } else if model('5') {
+            88.0
+        } else if model('7') || model('8') || model('9') {
+            if n.contains("X3D") { 93.0 } else { 97.0 }
+        } else {
+            92.0
+        };
+        Self { cpu, gpu: 86.0 }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppRule {
     pub exe: String,
@@ -176,7 +216,8 @@ pub struct Config {
     pub theme: Theme,
     pub animate: bool,
     pub close_to_tray: bool,
-    pub critical: f32,
+    /// Пусто: подбираем по модели процессора.
+    pub limits: Option<Limits>,
     pub active: String,
     pub presets: Vec<Preset>,
     pub fans: HashMap<String, Fan>,
@@ -190,7 +231,7 @@ impl Default for Config {
             theme: Theme::System,
             animate: true,
             close_to_tray: true,
-            critical: 92.0,
+            limits: None,
             // Пока человек сам не выбрал пресет, железо не трогаем.
             active: "bios".into(),
             presets: Preset::builtin(),
@@ -243,7 +284,9 @@ impl Config {
             p.smart.min = p.smart.min.clamp(0.0, 95.0);
             p.smart.max = p.smart.max.clamp(p.smart.min + 5.0, 100.0);
         }
-        self.critical = self.critical.clamp(70.0, 100.0);
+        if let Some(l) = &mut self.limits {
+            *l = Limits { cpu: l.cpu.clamp(70.0, 100.0), gpu: l.gpu.clamp(70.0, 95.0) };
+        }
         if self.preset(&self.active).is_none() {
             self.active = "bios".into();
         }
@@ -294,7 +337,7 @@ impl Config {
             Fan {
                 label,
                 place,
-                min: if place == Place::Pump { 60.0 } else { 0.0 },
+                min: if place == Place::Pump { 75.0 } else { 0.0 },
                 max_rpm: None,
                 can_stop: place == Place::Gpu,
                 seen: c.rpm.unwrap_or(0.0) > 50.0 || place == Place::Gpu,
@@ -307,6 +350,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_follow_the_chip() {
+        for (name, t) in [
+            ("AMD Ryzen 7 7800X3D 8-Core Processor", 86.0),
+            ("AMD Ryzen 7 9800X3D 8-Core Processor", 93.0),
+            ("AMD Ryzen 9 7950X 16-Core Processor", 97.0),
+            ("AMD Ryzen 5 5600X 6-Core Processor", 88.0),
+            ("Intel(R) Core(TM) i7-14700K", 96.0),
+            ("13th Gen Intel(R) Core(TM) i5-13400F", 96.0),
+            ("", 92.0),
+        ] {
+            assert_eq!(Limits::for_cpu(name).cpu, t, "{name}");
+        }
+    }
 
     #[test]
     fn night_wraps_midnight() {
@@ -328,8 +386,8 @@ mod tests {
 
     #[test]
     fn old_config_without_new_fields_loads() {
-        let c: Config = serde_json::from_str(r#"{"critical":88.0}"#).unwrap();
-        assert_eq!(c.critical, 88.0);
+        let c: Config = serde_json::from_str(r#"{"animate":false}"#).unwrap();
+        assert!(!c.animate);
         assert_eq!(c.presets.len(), 5);
     }
 }

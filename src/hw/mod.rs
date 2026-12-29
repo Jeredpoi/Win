@@ -51,10 +51,22 @@ impl Frame {
             .or_else(|| cpu().filter(|(s, _)| !s.name.contains("Distance")).map(|(_, v)| v).reduce(f32::max))
     }
 
-    /// Самая горячая из видеокарт: встройка почти всегда холоднее дискретной.
+    /// Наша ли это видеокарта. Встройка греется от процессора и раскрутила бы вентиляторы холодной карты,
+    /// поэтому смотрим на карты со своими вентиляторами, а если таких нет, на все, кроме Intel.
+    fn main_gpu(&self, hw: &str, ty: &str) -> bool {
+        if !ty.starts_with("Gpu") {
+            return false;
+        }
+        let mut own = self.controls.iter().filter(|c| c.is_gpu()).peekable();
+        if own.peek().is_some() {
+            return own.any(|c| c.hw == hw);
+        }
+        ty != "GpuIntel" || !self.sensors.iter().any(|s| s.hw_type.starts_with("Gpu") && s.hw_type != "GpuIntel")
+    }
+
     pub fn gpu_temp(&self) -> Option<f32> {
         self.temps()
-            .filter(|(s, _)| s.hw_type.starts_with("Gpu") && s.name == "GPU Core")
+            .filter(|(s, _)| self.main_gpu(&s.hw, &s.hw_type) && s.name == "GPU Core")
             .map(|(_, v)| v)
             .reduce(f32::max)
     }
@@ -66,23 +78,23 @@ impl Frame {
     pub fn gpu_load(&self) -> Option<f32> {
         self.sensors
             .iter()
-            .filter(|s| s.hw_type.starts_with("Gpu") && s.kind == "Load" && s.name == "GPU Core")
+            .filter(|s| self.main_gpu(&s.hw, &s.hw_type) && s.kind == "Load" && s.name == "GPU Core")
             .filter_map(|s| s.value)
             .reduce(f32::max)
     }
 
-    fn power(&self, hw: &str) -> Option<f32> {
+    fn power(&self, hw: impl Fn(&Sensor) -> bool) -> Option<f32> {
         self.sensors
             .iter()
-            .filter(|s| s.hw_type.starts_with(hw) && s.kind == "Power" && (s.name.contains("Package") || s.name.contains("Board")))
+            .filter(|s| hw(s) && s.kind == "Power" && (s.name.contains("Package") || s.name.contains("Board")))
             .filter_map(|s| s.value.filter(|v| *v > 0.5 && *v < 1500.0))
             .reduce(f32::max)
     }
     pub fn cpu_power(&self) -> Option<f32> {
-        self.power("Cpu")
+        self.power(|s| s.hw_type == "Cpu")
     }
     pub fn gpu_power(&self) -> Option<f32> {
-        self.power("Gpu")
+        self.power(|s| self.main_gpu(&s.hw, &s.hw_type))
     }
 
     pub fn temp_by_id(&self, id: &str) -> Option<f32> {
@@ -111,6 +123,29 @@ pub trait Backend: Send {
     /// `None` возвращает вентилятор под управление BIOS.
     fn set(&mut self, id: &str, percent: Option<f32>);
     fn link(&self) -> Link;
+    /// Вернуть управление BIOS уже не выйдет: помощник упал и не успел запомнить исходное состояние.
+    fn bios_lost(&self) -> bool {
+        false
+    }
     /// Перезапустить связь, например после установки драйвера.
     fn restart(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrated_gpu_does_not_drive_the_card() {
+        let t = |hw: &str, ty: &str, v| Sensor { name: "GPU Core".into(), hw: hw.into(), hw_type: ty.into(), kind: "Temperature".into(), value: Some(v), ..Default::default() };
+        let mut f = Frame { sensors: vec![t("UHD 770", "GpuIntel", 88.0), t("RTX 4070", "GpuNvidia", 41.0)], ..Default::default() };
+        assert_eq!(f.gpu_temp(), Some(41.0));
+        f.controls = vec![Control { hw: "RTX 4070".into(), hw_type: "GpuNvidia".into(), ..Default::default() }];
+        f.sensors[0].hw_type = "GpuAmd".into();
+        assert_eq!(f.gpu_temp(), Some(41.0));
+        f.sensors.truncate(1);
+        f.sensors[0].hw_type = "GpuIntel".into();
+        f.controls.clear();
+        assert_eq!(f.gpu_temp(), Some(88.0));
+    }
 }

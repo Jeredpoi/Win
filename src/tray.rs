@@ -16,6 +16,10 @@ thread_local! {
 pub fn hide_window() {
     unsafe { ShowWindow(HWND_.load(Relaxed) as _, SW_HIDE) };
 }
+/// Спрятанное окно не рисуем: незачем греть процессор.
+pub fn visible() -> bool {
+    unsafe { IsWindowVisible(HWND_.load(Relaxed) as _) != 0 }
+}
 pub fn show_window(h: isize) {
     unsafe {
         let h = h as _;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{AppRule, Theme};
+use crate::config::{AppRule, Limits, Theme};
 use crate::engine::Proc;
 use crate::sys::clean::{self, Entry};
 use crate::sys::{Dns, Plan, PowerAction, Priority, Program, Service, Start, Startup, TWEAKS};
@@ -783,7 +783,19 @@ impl App {
         setting(ui, "Движение на схеме", "Крутящиеся вентиляторы и воздух. Выключите, чтобы программа совсем не тратила ресурсы", |ui| {
             toggle(ui, &mut self.cfg.animate, "Движение на схеме");
         });
-        ui.allocate_ui(vec2(420.0, 50.0), |ui| slide(ui, "Температура, при которой всё включается на 100%", &mut self.cfg.critical, 75.0..=100.0, "°"));
+        let auto = Limits::for_cpu(&self.live.info.cpu);
+        setting(ui, "Пределы температуры выбрать самому", &format!("Сейчас по модели процессора: полный ход с {:.0}°, для видеокарты с {:.0}°.", auto.cpu, auto.gpu), |ui| {
+            let mut on = self.cfg.limits.is_some();
+            if toggle(ui, &mut on, "Пределы температуры выбрать самому").changed() {
+                self.cfg.limits = on.then_some(auto);
+            }
+        });
+        if let Some(l) = &mut self.cfg.limits {
+            ui.allocate_ui(vec2(420.0, 100.0), |ui| {
+                slide(ui, "Процессор: полный ход с", &mut l.cpu, 70.0..=100.0, "°");
+                slide(ui, "Видеокарта: полный ход с", &mut l.gpu, 70.0..=95.0, "°");
+            });
+        }
         section(ui, "Если что-то не так");
         setting(ui, "Датчики", "Заново найти вентиляторы и датчики", |ui| {
             if ui.button("Найти заново").clicked() {

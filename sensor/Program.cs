@@ -44,9 +44,11 @@ static class Program
 
         using var watchdog = new Timer(_ =>
         {
-            lock (Gate)
-                if (Taken.Count > 0 && unchecked(Environment.TickCount - lastCommand) > WatchdogSeconds * 1000)
-                    ReleaseAll();
+            if (unchecked(Environment.TickCount - lastCommand) <= WatchdogSeconds * 1000) return;
+            // Опрос железа мог зависнуть вместе с блокировкой. Вентиляторы важнее: отдаём их и выходим.
+            if (Monitor.TryEnter(Gate, 2000))
+                try { ReleaseAll(); } finally { Monitor.Exit(Gate); }
+            else Bail();
         }, null, 3000, 3000);
 
         try
@@ -72,32 +74,49 @@ static class Program
         return 0;
     }
 
+    static void Bail()
+    {
+        ReleaseAll();
+        Environment.Exit(Taken.Count == 0 ? 0 : 2);
+    }
+
+    /// Просим основной поток закончить, а если он завис, заканчиваем за него.
+    static void Finish()
+    {
+        Quit.Set();
+        if (Monitor.TryEnter(Gate, 2500)) Monitor.Exit(Gate);
+        else Bail();
+    }
+
     static void ReadCommands()
     {
         string line;
         while ((line = Console.In.ReadLine()) != null)
         {
             var p = line.Trim().Split(' ');
+            if (p[0] == "quit") break;
             lock (Gate)
             {
                 lastCommand = Environment.TickCount;
                 try
                 {
-                    if (p[0] == "quit") break;
                     if (p[0] == "auto" && p.Length == 2) Release(p[1]);
                     if (p[0] == "set" && p.Length == 3 && Controls.TryGetValue(p[1], out var s)
                         && float.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var v)
                         && !float.IsNaN(v))
                     {
                         var c = s.Control;
-                        c.SetSoftware(Math.Max(c.MinSoftwareValue, Math.Min(c.MaxSoftwareValue, v)));
+                        v = Math.Max(c.MinSoftwareValue, Math.Min(c.MaxSoftwareValue, v));
+                        // Одинаковое значение библиотека в плату не пишет, а после сна плата его уже забыла.
+                        if (c.ControlMode == ControlMode.Software && v == c.SoftwareValue) v += v > 50 ? -0.01f : 0.01f;
+                        c.SetSoftware(v);
                         Taken.Add(p[1]);
                     }
                 }
                 catch (Exception e) { Console.Error.WriteLine(e.Message); }
             }
         }
-        Quit.Set();
+        Finish();
     }
 
     static void Release(string id)
@@ -108,7 +127,8 @@ static class Program
     static void ReleaseAll()
     {
         foreach (var id in Taken.ToArray())
-            try { Release(id); } catch (Exception e) { Console.Error.WriteLine(e.Message); }
+            try { Release(id); }
+            catch (Exception e) { Console.Error.WriteLine(e.Message); }
     }
 
     static void Update(IHardware hw)
@@ -155,7 +175,7 @@ static class Program
                     + Str(hw.HardwareType.ToString()) + ",\"kind\":" + Str(s.SensorType.ToString()) + ",\"value\":" + Num(s.Value) + "}");
             }
         }
-        return "{\"driver\":" + (PawnIo.IsInstalled ? "true" : "false")
+        return "{\"driver\":" + (PawnIo.IsInstalled && PawnIo.Version >= new Version(2, 1) ? "true" : "false")
             + ",\"sensors\":[" + string.Join(",", sensors) + "],\"controls\":[" + string.Join(",", controls) + "]}";
     }
 

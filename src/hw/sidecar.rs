@@ -15,6 +15,9 @@ pub struct Sidecar {
     last_frame: Instant,
     retry_at: Option<Instant>,
     failures: u32,
+    /// Мы управляли вентиляторами, а помощник умер, не вернув их: плата осталась на последней скорости.
+    owned: bool,
+    lost: bool,
 }
 
 impl Sidecar {
@@ -27,6 +30,8 @@ impl Sidecar {
             last_frame: Instant::now(),
             retry_at: None,
             failures: 0,
+            owned: false,
+            lost: false,
         };
         s.spawn();
         s
@@ -77,11 +82,15 @@ impl Sidecar {
     }
 
     fn fail(&mut self, why: String) {
-        self.stop();
+        let clean = self.stop();
+        self.lost |= self.owned && !clean;
+        self.owned = false;
         self.failures += 1;
-        let again = self.failures <= 5;
-        self.link = Link::Failed(if again { format!("{why} Перезапускаю.") } else { format!("{why} Вентиляторами управляет BIOS.") });
-        self.retry_at = again.then(|| Instant::now() + Duration::from_secs(5));
+        // Сначала быстро: пока помощника нет, вентиляторы стоят на последней скорости.
+        let wait = if self.failures <= 5 { 1 } else { 30 };
+        let tail = if self.lost { "Перезапускаю. Чтобы вернуть вентиляторы BIOS, перезагрузите ПК." } else { "Перезапускаю." };
+        self.link = Link::Failed(format!("{why} {tail}"));
+        self.retry_at = Some(Instant::now() + Duration::from_secs(wait));
     }
 
     fn send(&mut self, line: &str) {
@@ -93,20 +102,24 @@ impl Sidecar {
     }
 
     /// Помощник сам отдаёт вентиляторы BIOS при выходе, поэтому даём ему время закончить.
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
         self.send("quit");
         self.stdin = None;
         if let Some(mut c) = self.child.take() {
             let until = Instant::now() + Duration::from_secs(4);
             while Instant::now() < until {
-                if !matches!(c.try_wait(), Ok(None)) {
-                    return;
+                match c.try_wait() {
+                    Ok(None) => {}
+                    Ok(Some(s)) => return s.success(),
+                    Err(_) => return false,
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             let _ = c.kill();
             let _ = c.wait();
+            return false;
         }
+        true
     }
 }
 
@@ -143,7 +156,10 @@ impl Backend for Sidecar {
 
     fn set(&mut self, id: &str, percent: Option<f32>) {
         match percent {
-            Some(p) => self.send(&format!("set {id} {p:.1}")),
+            Some(p) => {
+                self.owned = true;
+                self.send(&format!("set {id} {p:.1}"));
+            }
             None => self.send(&format!("auto {id}")),
         }
     }
@@ -152,8 +168,14 @@ impl Backend for Sidecar {
         self.link.clone()
     }
 
+    fn bios_lost(&self) -> bool {
+        self.lost
+    }
+
     fn restart(&mut self) {
-        self.stop();
+        let clean = self.stop();
+        self.lost |= self.owned && !clean;
+        self.owned = false;
         self.failures = 0;
         self.spawn();
     }

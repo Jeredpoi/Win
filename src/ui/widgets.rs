@@ -67,6 +67,14 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, opti
     let h = size * 2.1;
     let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum(), h), Sense::hover());
     ui.painter().rect_filled(rect, 4.0, p.bg);
+    // Жёлтая плашка переезжает к новому положению, а не перескакивает.
+    if let Some(i) = options.iter().position(|(v, _)| v == value) {
+        let key = ui.scope_id().with((id, "plate"));
+        let ease = |n: &str, v: f32| ui.ctx().animate_value_with_time(key.with(n), v, 0.14);
+        let left = ease("x", widths[..i].iter().sum());
+        let plate = Rect::from_min_size(rect.min + vec2(left, 0.0), vec2(ease("w", widths[i]), h));
+        ui.painter().rect_filled(plate, 4.0, p.signal);
+    }
     let (mut x, mut changed) = (rect.left(), false);
     for ((v, label), w) in options.iter().zip(widths) {
         let r = Rect::from_min_size(pos2(x, rect.top()), vec2(w, h));
@@ -74,9 +82,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, opti
         let resp = ui.interact(r, ui.scope_id().with((id, *label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let on = *value == *v;
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
-        if on {
-            ui.painter().rect_filled(r, 4.0, p.signal);
-        } else if resp.hovered() {
+        if !on && resp.hovered() {
             ui.painter().rect_filled(r, 4.0, p.line.gamma_multiply(0.6));
         }
         if resp.has_focus() {

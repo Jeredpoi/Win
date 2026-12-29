@@ -6,7 +6,7 @@
 //! 2. ПИ-регулятор доводит остаток и смотрит на шесть секунд вперёд по скорости нагрева.
 //! 3. Терпение. Скачок на пару секунд от открытия вкладки не раскручивает вентилятор.
 //! 4. Тишина. В долгом простое вентилятор, которому это разрешено, останавливается.
-use crate::config::{Fan, Mode, Place, Smart, Source};
+use crate::config::{Limits, Fan, Mode, Place, Smart, Source};
 use crate::hw::Frame;
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,17 @@ impl Inputs {
             _ => (cpu + gpu) / 2.0,
         };
         v.clamp(0.0, (CELLS - 1) as f32)
+    }
+
+    /// Сколько градусов осталось до опасного у того, что охлаждает этот вентилятор.
+    fn headroom(&self, place: Place, l: Limits) -> f32 {
+        let cpu = self.cpu.map_or(f32::MAX, |t| l.cpu - t);
+        let gpu = self.gpu.map_or(f32::MAX, |t| l.gpu - t);
+        match place {
+            Place::Cpu | Place::Pump => cpu,
+            Place::Gpu => gpu,
+            _ => cpu.min(gpu),
+        }
     }
 
     fn load(&self, place: Place) -> f32 {
@@ -122,6 +133,10 @@ pub enum Why {
     #[default]
     Bios,
     NoSensor,
+    /// BIOS уже не вернуть до перезагрузки.
+    NoBios,
+    Fight,
+    Refused,
     Manual,
     Curve,
     Panic,
@@ -139,6 +154,9 @@ impl Why {
         match self {
             Why::Bios => "Управляет BIOS",
             Why::NoSensor => "Датчик молчит, управление у BIOS",
+            Why::NoBios => "BIOS вернётся после перезагрузки ПК, пока держу 60%",
+            Why::Fight => "Скорость меняет кто-то ещё. Закройте FanControl, Armoury Crate, MSI Center и похожие программы",
+            Why::Refused => "Карта не слушается: похоже, драйвер не даёт ею управлять",
             Why::Manual => "Скорость задана вручную",
             Why::Curve => "Идёт по кривой",
             Why::Panic => "Перегрев, полный ход",
@@ -158,7 +176,7 @@ pub struct Ctx<'a> {
     pub fan: &'a Fan,
     pub inp: &'a Inputs,
     pub frame: &'a Frame,
-    pub critical: f32,
+    pub limits: Limits,
     pub dt: f32,
 }
 
@@ -177,6 +195,12 @@ pub struct FanState {
     silent: bool,
     held: Option<f32>,
     out: Option<f32>,
+    /// Сколько секунд горячее предела и сколько секунд молчит датчик.
+    over: f32,
+    missing: f32,
+    /// Остаток толчка: с места вентилятору нужно больше, чем на ходу.
+    kick: f32,
+    last: Option<f32>,
     panic: bool,
     pub why: Why,
 }
@@ -184,6 +208,23 @@ pub struct FanState {
 impl FanState {
     /// Процент для вентилятора или `None`, если им управляет BIOS.
     pub fn step(&mut self, mode: &Mode, mem: &mut Learned, c: &Ctx) -> Option<f32> {
+        let want = self.decide(mode, mem, c);
+        if self.last == Some(0.0) && want.is_some_and(|w| w > 0.0) {
+            self.kick(2.0);
+        }
+        self.last = want;
+        if self.kick > 0.0 && c.fan.place != Place::Gpu {
+            self.kick -= c.dt;
+            return want.map(|w| w.max(60.0));
+        }
+        want
+    }
+
+    pub fn kick(&mut self, secs: f32) {
+        self.kick = secs;
+    }
+
+    fn decide(&mut self, mode: &Mode, mem: &mut Learned, c: &Ctx) -> Option<f32> {
         let src = match mode {
             Mode::Bios => {
                 *self = Self::default();
@@ -194,9 +235,17 @@ impl FanState {
         };
         let reading = c.inp.pick(&src, c.fan.place, c.frame);
 
+        // Датчик моргнул: пять секунд держим прежнюю скорость, а не бросаем всё.
+        let blind = c.inp.hottest().is_none() || (reading.is_none() && !matches!(mode, Mode::Fixed(_)));
+        self.missing = if blind { self.missing + c.dt } else { 0.0 };
+        if blind && self.missing < 5.0 && self.out.is_some() {
+            return self.emit(c.fan);
+        }
+
         // Перегрев важнее любых настроек. Отпускаем с запасом, чтобы не дёргаться на границе.
-        let hot = c.inp.hottest().unwrap_or(0.0).max(reading.unwrap_or(0.0));
-        self.panic = hot >= c.critical || (self.panic && hot > c.critical - 10.0);
+        let room = c.inp.headroom(Place::Front, c.limits);
+        self.over = if room <= 0.0 { self.over + c.dt } else { 0.0 };
+        self.panic = self.over >= 3.0 || room <= -4.0 || (self.panic && room < 10.0);
         if self.panic {
             self.why = Why::Panic;
             self.silent = false;
@@ -213,7 +262,7 @@ impl FanState {
 
         // Датчик пропал: вслепую не крутим, пусть решает BIOS.
         let Some(raw) = reading else {
-            *self = Self { why: Why::NoSensor, ..Self::default() };
+            *self = Self { why: Why::NoSensor, missing: self.missing, ..Self::default() };
             return None;
         };
 
@@ -251,7 +300,7 @@ impl FanState {
             Some(o) => o + (want - o).clamp(-down * dt, up * dt),
         };
         // На плавном ходу можно попасть в мёртвую зону между нулём и минимумом.
-        self.out = Some(if out < c.fan.min { if want == 0.0 { 0.0 } else { c.fan.min } } else { out });
+        self.out = Some(if out < c.fan.low() { if want == 0.0 { 0.0 } else { c.fan.low() } } else { out });
         self.emit(c.fan)
     }
 
@@ -263,7 +312,7 @@ impl FanState {
             return None;
         }
         match fan.avoid {
-            Some((lo, hi)) if out > lo && out < hi => Some(if fan.place != Place::Pump && out < (lo + hi) / 2.0 { lo.max(fan.min) } else { hi }),
+            Some((lo, hi)) if out > lo && out < hi => Some(if fan.place != Place::Pump && out < (lo + hi) / 2.0 { lo.max(fan.low()) } else { hi }),
             _ => Some(out),
         }
     }
@@ -272,6 +321,7 @@ impl FanState {
         let (s, dt, place) = (c.smart, c.dt, c.fan.place);
         let lazy = 1.0 - s.response;
         let span = s.max - s.min;
+        let headroom = c.inp.headroom(place, c.limits);
         // Насосу и вентиляторам карты терпеть незачем: у них масса и так сглаживает скачки.
         let patience = if matches!(place, Place::Pump) { 0.0 } else { 1.5 + 8.0 * lazy };
 
@@ -281,7 +331,7 @@ impl FanState {
 
         // Скачок: горячее, чем недавно, но ещё далеко до опасного.
         self.spike = if raw > self.soak + 4.0 { self.spike + dt } else { 0.0 };
-        let spiking = self.spike > 0.0 && self.spike <= patience && raw < c.critical - 14.0;
+        let spiking = self.spike > 0.0 && self.spike <= patience && headroom > 14.0;
         let t = if spiking { self.soak.min(temp) } else { temp };
         if !spiking {
             // Пока решаем, скачок ли это, точка отсчёта стоит на месте.
@@ -289,9 +339,14 @@ impl FanState {
         }
 
         // Простой: холодно и не греется. Возвращаемся с запасом, чтобы не включаться раз в минуту.
-        let calm = temp < s.target - 14.0 && self.slope < 0.1;
+        // Видеокарты изготовители останавливают около 50 градусов, корпусным хватает запаса до цели.
+        let watts = c.inp.gpu_w.unwrap_or(0.0);
+        let (calm, wake) = match place {
+            Place::Gpu => (temp < 50.0 && watts < 50.0, temp > 55.0 || watts > 100.0),
+            _ => (temp < s.target - 14.0 && self.slope < 0.1, temp > s.target - 7.0),
+        };
         self.idle = if calm { self.idle + dt } else { 0.0 };
-        if self.silent && temp > s.target - 7.0 {
+        if self.silent && wake {
             self.silent = false;
         } else if c.fan.can_stop && self.idle > 25.0 {
             self.silent = true;
@@ -314,8 +369,8 @@ impl FanState {
         if !spiking && (raw_out < s.max || err < 0.0) && (raw_out > s.min || err > 0.0) {
             self.integral = (self.integral + ki * err * dt).clamp(-span, span);
         }
-        // За 8 градусов до критической потолок пресета плавно снимается.
-        let relief = ((temp - (c.critical - 8.0)) / 8.0).clamp(0.0, 1.0);
+        // За 5 градусов до предела потолок пресета плавно снимается.
+        let relief = ((5.0 - headroom) / 5.0).clamp(0.0, 1.0);
         let out = (base + kp * err + self.integral).clamp(s.min, s.max + (100.0 - s.max) * relief);
 
         // Ровно держим цель или уверенно лежим на пределе: это и есть знание, запоминаем.
@@ -354,10 +409,7 @@ impl FanState {
 
 fn floor(want: f32, fan: &Fan) -> f32 {
     let want = want.clamp(0.0, 100.0);
-    if fan.place == Place::Pump {
-        return want.max(60.0);
-    }
-    if want < 1.0 && fan.can_stop { 0.0 } else { want.max(fan.min) }
+    if want < 1.0 && fan.can_stop && fan.place != Place::Pump { 0.0 } else { want.max(fan.low()) }
 }
 
 #[cfg(test)]
@@ -373,10 +425,11 @@ mod tests {
     fn at(t: f32) -> Inputs {
         Inputs { cpu: Some(t), cpu_load: 50.0, ..Default::default() }
     }
+    const L: Limits = Limits { cpu: 92.0, gpu: 86.0 };
     const S: Smart = Smart { target: 65.0, min: 25.0, max: 80.0, response: 0.5 };
 
     fn run(st: &mut FanState, m: &Mode, f: &Fan, inp: &Inputs) -> Option<f32> {
-        st.step(m, &mut Learned::default(), &Ctx { smart: &S, fan: f, inp, frame: &Frame::default(), critical: 92.0, dt: 1.0 })
+        st.step(m, &mut Learned::default(), &Ctx { smart: &S, fan: f, inp, frame: &Frame::default(), limits: L, dt: 1.0 })
     }
 
     #[test]
@@ -392,7 +445,11 @@ mod tests {
         let zero = Curve { source: Source::Cpu, points: vec![(0.0, 0.0), (100.0, 0.0)] };
         for m in [Mode::Fixed(20.0), Mode::Smart, Mode::Curve(zero)] {
             let mut st = FanState::default();
-            assert_eq!(run(&mut st, &m, &fan(Place::Cpu), &at(95.0)), Some(100.0));
+            // Секундный всплеск не повод, три секунды подряд уже перегрев.
+            run(&mut st, &m, &fan(Place::Cpu), &at(93.0));
+            assert!(!st.panicking());
+            run(&mut st, &m, &fan(Place::Cpu), &at(93.0));
+            assert_eq!(run(&mut st, &m, &fan(Place::Cpu), &at(93.0)), Some(100.0));
             // Держим, пока не остынет с запасом.
             assert_eq!(run(&mut st, &m, &fan(Place::Cpu), &at(85.0)), Some(100.0));
             assert!(run(&mut st, &m, &fan(Place::Cpu), &at(60.0)).unwrap() < 100.0);
@@ -403,6 +460,36 @@ mod tests {
     #[test]
     fn lost_sensor_returns_fan_to_bios() {
         assert_eq!(run(&mut FanState::default(), &Mode::Smart, &fan(Place::Cpu), &Inputs::default()), None);
+    }
+
+    #[test]
+    fn blinking_sensor_keeps_speed() {
+        let (f, mut st) = (fan(Place::Cpu), FanState::default());
+        for _ in 0..3 {
+            run(&mut st, &Mode::Smart, &f, &at(97.0));
+        }
+        for _ in 0..4 {
+            assert_eq!(run(&mut st, &Mode::Smart, &f, &Inputs::default()), Some(100.0));
+        }
+        assert_eq!(run(&mut st, &Mode::Smart, &f, &Inputs::default()), None);
+        assert_eq!(run(&mut st, &Mode::Smart, &f, &Inputs::default()), None);
+    }
+
+    #[test]
+    fn unknown_fan_is_not_stopped_by_accident() {
+        let mut f = fan(Place::Cpu);
+        f.min = 0.0;
+        assert_eq!(run(&mut FanState::default(), &Mode::Fixed(0.0), &f, &at(40.0)), Some(20.0));
+    }
+
+    #[test]
+    fn standing_fan_gets_a_push() {
+        let mut f = fan(Place::Front);
+        f.can_stop = true;
+        let mut st = FanState::default();
+        assert_eq!(run(&mut st, &Mode::Fixed(0.0), &f, &at(40.0)), Some(0.0));
+        let v: Vec<_> = (0..4).map(|_| run(&mut st, &Mode::Fixed(25.0), &f, &at(40.0)).unwrap()).collect();
+        assert_eq!(v, [60.0, 60.0, 25.0, 25.0]);
     }
 
     #[test]
@@ -509,7 +596,7 @@ mod tests {
                     let mut cpu_out = 0.0;
                     for (i, c) in fr.controls.iter().enumerate() {
                         let f = fan(if c.is_gpu() { Place::Gpu } else { Place::Cpu });
-                        let ctx = Ctx { smart: &self.smart, fan: &f, inp: &inp, frame: &fr, critical: 92.0, dt: 1.0 };
+                        let ctx = Ctx { smart: &self.smart, fan: &f, inp: &inp, frame: &fr, limits: L, dt: 1.0 };
                         let o = self.st[i].step(&Mode::Smart, &mut self.mem[i], &ctx);
                         self.demo.set(&c.id, o);
                         if i == 0 {
