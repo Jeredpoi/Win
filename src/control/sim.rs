@@ -107,7 +107,7 @@ impl Desk {
             };
             for i in 0..3 {
                 let place = [if self.pc.unnamed { Place::Rear } else { Place::Cpu }, Place::Gpu, Place::Front][i];
-                let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: self.pc.can_stop || i == 1, seen: true, avoid: None };
+                let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: self.pc.can_stop || i == 1, seen: true, avoid: None, trim: 0.0 };
                 let ctx = Ctx { smart: &self.smart, fan: &fan, inp: &inp, frame: &Frame::default(), limits: self.limits, dt: 1.0, help: false, learn: true, taken: false };
                 let was = self.st[i].panicking();
                 let out = self.st[i].step(&self.mode, &mut self.mem[i], &ctx);

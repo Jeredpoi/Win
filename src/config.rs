@@ -43,6 +43,13 @@ pub struct Smart {
     pub max: f32,
     /// 0 лениво, 1 резко.
     pub response: f32,
+    /// Насколько сильно корпусные продувают корпус по выделяемому теплу, даже если чипы не горячие. 0 никак, 1 сильно.
+    #[serde(default = "half")]
+    pub air: f32,
+}
+
+fn half() -> f32 {
+    0.5
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,21 +74,21 @@ impl Preset {
     }
 
     pub fn builtin() -> Vec<Preset> {
-        let p = |id: &str, name: &str, default_mode, target, min, max, response| Preset {
+        let p = |id: &str, name: &str, default_mode, target, min, max, response, air| Preset {
             id: id.into(),
             name: name.into(),
             default_mode,
-            smart: Smart { target, min, max, response },
+            smart: Smart { target, min, max, response, air },
             fans: HashMap::new(),
             power_plan: None,
             eco: None,
         };
         vec![
-            p("quiet", "Тихий", Mode::Smart, 74.0, 20.0, 55.0, 0.2),
-            p("balance", "Баланс", Mode::Smart, 66.0, 25.0, 80.0, 0.5),
-            p("game", "Игры", Mode::Smart, 60.0, 35.0, 100.0, 0.85),
-            p("max", "Максимум", Mode::Fixed(100.0), 50.0, 60.0, 100.0, 1.0),
-            p("bios", "Как в BIOS", Mode::Bios, 66.0, 25.0, 80.0, 0.5),
+            p("quiet", "Тихий", Mode::Smart, 74.0, 20.0, 55.0, 0.2, 0.5),
+            p("balance", "Баланс", Mode::Smart, 66.0, 25.0, 80.0, 0.5, 0.6),
+            p("game", "Игры", Mode::Smart, 60.0, 35.0, 100.0, 0.85, 0.7),
+            p("max", "Максимум", Mode::Fixed(100.0), 50.0, 60.0, 100.0, 1.0, 1.0),
+            p("bios", "Как в BIOS", Mode::Bios, 66.0, 25.0, 80.0, 0.5, 0.6),
         ]
     }
 
@@ -134,6 +141,9 @@ pub struct Fan {
     /// Проценты, на которых корпус гудит: проскакиваем.
     #[serde(default)]
     pub avoid: Option<(f32, f32)>,
+    /// Насколько быстрее или тише остальных крутить его в умном режиме, в процентах.
+    #[serde(default)]
+    pub trim: f32,
 }
 
 impl Fan {
@@ -370,9 +380,11 @@ impl Config {
             p.smart.max = p.smart.max.clamp(p.smart.min + 5.0, 100.0);
             p.smart.target = p.smart.target.clamp(40.0, 90.0);
             p.smart.response = p.smart.response.clamp(0.0, 1.0);
+            p.smart.air = p.smart.air.clamp(0.0, 1.0);
         }
         for f in self.fans.values_mut() {
             f.min = f.min.clamp(0.0, 100.0);
+            f.trim = f.trim.clamp(-20.0, 40.0);
             f.avoid = f.avoid.map(|(lo, hi)| (lo.clamp(0.0, 97.0), hi.clamp(0.0, 100.0))).filter(|(lo, hi)| lo < hi);
         }
         if let Some(l) = &mut self.limits {
@@ -452,6 +464,7 @@ impl Config {
                 can_stop: place == Place::Gpu,
                 seen: c.rpm.unwrap_or(0.0) > 50.0 || place == Place::Gpu,
                 avoid: None,
+                trim: 0.0,
             },
         );
     }
@@ -537,12 +550,12 @@ mod tests {
     #[test]
     fn crazy_numbers_are_tamed() {
         let mut c = Config::default();
-        c.presets[0].smart = Smart { target: 900.0, min: -5.0, max: 700.0, response: 9.0 };
+        c.presets[0].smart = Smart { target: 900.0, min: -5.0, max: 700.0, response: 9.0, air: 7.0 };
         c.presets[0].fans.insert("a".into(), Mode::Fixed(-40.0));
-        let f = Fan { label: "12".into(), place: Place::Rear, min: 400.0, max_rpm: None, can_stop: false, seen: true, avoid: Some((60.0, 20.0)) };
+        let f = Fan { label: "12".into(), place: Place::Rear, min: 400.0, max_rpm: None, can_stop: false, seen: true, avoid: Some((60.0, 20.0)), trim: 0.0 };
         c.fans = [("a".to_string(), f.clone()), ("b".to_string(), f)].into();
         let c = c.repaired();
-        assert_eq!(c.presets[0].smart, Smart { target: 90.0, min: 0.0, max: 100.0, response: 1.0 });
+        assert_eq!(c.presets[0].smart, Smart { target: 90.0, min: 0.0, max: 100.0, response: 1.0, air: 1.0 });
         assert_eq!(*c.presets[0].mode("a"), Mode::Fixed(0.0));
         assert_eq!((c.fans["a"].min, c.fans["a"].avoid), (100.0, None));
         assert_ne!(c.fans["a"].label, c.fans["b"].label);

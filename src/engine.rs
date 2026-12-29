@@ -249,7 +249,7 @@ impl Engine {
     pub fn stop(&self) {
         let (tx, rx) = channel();
         self.send(Cmd::Stop(tx));
-        let _ = rx.recv_timeout(Duration::from_secs(7));
+        let _ = rx.recv_timeout(Duration::from_secs(10));
     }
 }
 

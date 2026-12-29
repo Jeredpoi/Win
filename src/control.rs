@@ -81,6 +81,11 @@ impl Inputs {
         }
     }
 
+    /// Сколько тепла попадает в корпус. Без датчика мощности прикидываем по загрузке.
+    fn heat(&self) -> f32 {
+        self.cpu_w.unwrap_or(self.cpu_load * 0.9) + self.gpu_w.unwrap_or(self.gpu_load * 2.0)
+    }
+
     fn load(&self, place: Place) -> f32 {
         match place {
             Place::Cpu | Place::Pump => self.cpu_load,
@@ -156,6 +161,8 @@ pub enum Why {
     Silent,
     Cooling,
     Floor,
+    /// Чипам хватает, но тёплый воздух из корпуса надо выгнать.
+    Air,
     Ceiling,
     Holding,
 }
@@ -178,6 +185,7 @@ impl Why {
             Why::Silent => "Простой, стою в тишине",
             Why::Cooling => "Остывает, плавно сбавляю",
             Why::Floor => "Прохладно, хватает минимума",
+            Why::Air => "Чипам прохладно, выдуваю тепло из корпуса",
             Why::Ceiling => "Упёрся в верхний предел пресета",
             Why::Holding => "Держу температуру",
         }
@@ -212,6 +220,8 @@ pub struct FanState {
     soak: f32,
     slope: f32,
     level: Option<f32>,
+    /// Сглаженное тепло: воздух в корпусе греется минутами, а не секундами.
+    heat: Option<f32>,
     integral: f32,
     /// Чего регулятор хотел в последние секунды.
     recent: Vec<f32>,
@@ -354,6 +364,10 @@ impl FanState {
             _ => {
                 mem.check(c.smart, place);
                 let want = self.smart(mem, raw, temp, c);
+                // Просьбу «тише» перед перегревом не слушаем.
+                let safe = self.room.map_or(1.0, |r| ((r - 8.0) / 8.0).clamp(0.0, 1.0));
+                let trim = if c.fan.trim < 0.0 { c.fan.trim * safe } else { c.fan.trim };
+                let want = if self.silent { want } else { (want + trim).clamp(1.0, 100.0) };
                 band = BAND;
                 let rush = if self.why == Why::Ahead { 1.6 } else { 1.0 };
                 (self.calm(want, c), (4.0 + 10.0 * c.smart.response) * rush, 1.0 + 2.0 * c.smart.response)
@@ -439,9 +453,13 @@ impl FanState {
         // Простой: холодно и не греется. Возвращаемся с запасом, чтобы не включаться раз в минуту.
         // Видеокарты изготовители останавливают около 50 градусов, корпусным хватает запаса до цели.
         let watts = c.inp.gpu_w.unwrap_or(0.0);
+        let case = !matches!(place, Place::Cpu | Place::Pump | Place::Gpu);
+        let heat = self.heat.map_or(c.inp.heat(), |h| h + (c.inp.heat() - h) * (dt / 30.0).min(1.0));
+        self.heat = Some(heat);
+        let airing = case && s.air > 0.0;
         let (calm, wake) = match place {
             Place::Gpu => (temp < 50.0 && watts < 50.0, temp > 55.0 || watts > 100.0),
-            _ => (temp < target - 14.0 && self.slope < 0.1, temp > target - 7.0),
+            _ => (temp < target - 14.0 && self.slope < 0.1 && !(airing && heat > 80.0), temp > target - 7.0 || (airing && heat > 110.0)),
         };
         self.idle = if calm { self.idle + dt } else { 0.0 };
         if self.silent && (wake || !c.fan.can_stop) {
@@ -461,7 +479,7 @@ impl FanState {
         let ahead = if spiking { 0.0 } else { ((self.slope - 0.15) * 6.0).clamp(0.0, 8.0) };
         let err = t + ahead - target;
         // Регулятор не должен копить то, чего вентилятор ещё не сделал.
-        let lag = self.out.map_or(0.0, |o| o - (base + self.integral).clamp(s.min, s.max));
+        let lag = self.out.map_or(0.0, |o| o - c.fan.trim - (base + self.integral).clamp(s.min, s.max));
         let kp = 1.5 + 2.0 * s.response;
         let ki = 0.03 + 0.05 * s.response;
         let raw_out = base + kp * err + self.integral;
@@ -473,10 +491,14 @@ impl FanState {
         let relief = ((5.0 - headroom) / 5.0).clamp(0.0, 1.0);
         let out = (base + kp * err + self.integral).clamp(s.min, s.max + (100.0 - s.max) * relief);
 
+        // Чем больше тепла в корпусе, тем сильнее продув, даже если до цели далеко. На 250 Вт он полный.
+        let air = if airing { s.min + span * s.air * ((heat - 40.0) / 210.0).clamp(0.0, 1.0) } else { 0.0 };
+        let blowing = air > out;
+
         // Ровно держим цель или уверенно лежим на пределе: это и есть знание, запоминаем.
         let still = self.slope.abs() < 0.12 && (level - now).abs() < 0.4;
         let settled = (t - target).abs() < 2.0 || (out <= s.min + 0.5 && t < target) || (out >= s.max - 0.5 && t > target);
-        self.steady = if still && settled && c.learn && !c.taken { self.steady + dt } else { 0.0 };
+        self.steady = if still && settled && !blowing && c.learn && !c.taken { self.steady + dt } else { 0.0 };
         if self.steady > 12.0 && relief == 0.0 {
             mem.learn(level, out);
             // Память взяла часть работы на себя, интеграл отдаёт ровно столько же. Обороты не прыгают.
@@ -485,8 +507,11 @@ impl FanState {
             self.steady = 6.0;
         }
 
-        let cur = self.out.unwrap_or(out);
-        self.why = if spiking {
+        let out = out.max(air);
+        let cur = self.out.map_or(out, |o| o - c.fan.trim);
+        self.why = if blowing && t < target + 3.0 {
+            Why::Air
+        } else if spiking {
             Why::Spike
         } else if out >= s.max - 0.5 && t > target + 1.0 {
             Why::Ceiling
@@ -525,13 +550,13 @@ mod tests {
     use crate::hw::demo::Demo;
 
     fn fan(place: Place) -> Fan {
-        Fan { label: "x".into(), place, min: 20.0, max_rpm: None, can_stop: false, seen: true, avoid: None }
+        Fan { label: "x".into(), place, min: 20.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0 }
     }
     fn at(t: f32) -> Inputs {
         Inputs { cpu: Some(t), cpu_load: 50.0, ..Default::default() }
     }
     const L: Limits = Limits { cpu: 92.0, gpu: 86.0 };
-    const S: Smart = Smart { target: 65.0, min: 25.0, max: 80.0, response: 0.5 };
+    const S: Smart = Smart { target: 65.0, min: 25.0, max: 80.0, response: 0.5, air: 0.0 };
 
     fn run(st: &mut FanState, m: &Mode, f: &Fan, inp: &Inputs) -> Option<f32> {
         st.step(m, &mut Learned::default(), &Ctx { smart: &S, fan: f, inp, frame: &Frame::default(), limits: L, dt: 1.0, help: false, learn: true, taken: false })
@@ -835,6 +860,32 @@ mod tests {
             let min = v.iter().map(|x| x.1).fold(f32::MAX, f32::min);
             (v.iter().map(|x| x.0).sum::<f32>() / v.len() as f32, max - min, max)
         }
+    }
+
+    #[test]
+    fn case_fans_blow_by_heat_not_only_by_target() {
+        // Как на живом ПК: «Тихий», чипы по 65 при цели 74, а в корпусе жарко.
+        let run = |air: f32, trim: f32, place: Place, watts: f32| {
+            let s = Smart { target: 74.0, min: 20.0, max: 55.0, response: 0.2, air };
+            let f = Fan { trim, ..fan(place) };
+            let inp = Inputs { cpu_w: Some(watts / 3.0), gpu_w: Some(watts / 1.5), gpu: Some(65.0), ..at(65.0) };
+            let (mut st, mut mem) = (FanState::default(), Learned::default());
+            let mut out = 0.0;
+            for _ in 0..400 {
+                out = st.step(&Mode::Smart, &mut mem, &Ctx { smart: &s, fan: &f, inp: &inp, frame: &Frame::default(), limits: Limits { cpu: 90.0, gpu: 86.0 }, dt: 1.0, help: false, learn: true, taken: false }).unwrap();
+            }
+            (out, st.why)
+        };
+        let (off, _) = run(0.0, 0.0, Place::Front, 240.0);
+        let (on, why) = run(1.0, 0.0, Place::Front, 240.0);
+        assert!(off < 24.0 && on > 45.0 && on <= 55.0, "{off} {on}");
+        assert_eq!(why, Why::Air);
+        assert!(run(1.0, 0.0, Place::Front, 50.0).0 < 26.0);
+        // Кулер процессора продувом не занимается.
+        assert!(run(1.0, 0.0, Place::Cpu, 240.0).0 < 24.0);
+        // Своя добавка сдвигает только этот вентилятор и остаётся в пределах.
+        assert!((run(0.0, 15.0, Place::Rear, 50.0).0 - off - 15.0).abs() < 4.0);
+        assert!(run(0.0, -20.0, Place::Rear, 50.0).0 >= 20.0);
     }
 
     #[test]
