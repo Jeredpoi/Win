@@ -142,6 +142,7 @@ pub enum Why {
     Panic,
     Spike,
     Ahead,
+    Chasing,
     Silent,
     Cooling,
     Floor,
@@ -162,6 +163,7 @@ impl Why {
             Why::Panic => "Перегрев, полный ход",
             Why::Spike => "Короткий скачок, пока не разгоняюсь",
             Why::Ahead => "Нагрузка выросла, разгоняюсь заранее",
+            Why::Chasing => "Горячее цели, прибавляю",
             Why::Silent => "Простой, стою в тишине",
             Why::Cooling => "Остывает, плавно сбавляю",
             Why::Floor => "Прохладно, хватает минимума",
@@ -392,6 +394,8 @@ impl FanState {
             Why::Ceiling
         } else if out > cur + 4.0 {
             Why::Ahead
+        } else if t > s.target + 3.0 {
+            Why::Chasing
         } else if out < cur - 4.0 {
             Why::Cooling
         } else if out <= s.min + 1.0 {

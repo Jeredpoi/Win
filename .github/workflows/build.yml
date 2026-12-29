@@ -1,0 +1,31 @@
+name: Сборка
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверки
+        run: cargo test --locked
+      - name: Программа
+        run: cargo build --release --locked
+      - name: Помощник датчиков
+        run: dotnet build sensor -c Release -o dist/sensor
+      - name: Собрать папку
+        shell: bash
+        run: |
+          cp target/release/tyaga.exe README.md THIRD-PARTY.md dist/
+          rm -f dist/sensor/*.pdb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tyaga-windows
+          path: dist
