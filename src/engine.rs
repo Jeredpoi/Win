@@ -655,7 +655,7 @@ impl Worker {
         live.usage = Arc::new(self.usage.clone());
         live.today = today;
         live.spinning = self.spin.as_ref().map(|s| s.0.clone());
-        live.calib_queue = self.calib.as_ref().filter(|_| self.queue_len > 0).map(|_| (self.queue_len - self.queue.len(), self.queue_len));
+        live.calib_queue = (self.queue_len > 0 && (self.calib.is_some() || !self.queue.is_empty())).then(|| ((self.queue_len - self.queue.len()).max(1), self.queue_len));
         live.calibration = self.calib.as_ref().map(|c| Calibration { fan: c.fan.clone(), progress: c.step as f32 / CALIB_STEPS.len() as f32 });
         live.history.push_back(sample);
         while live.history.len() > HISTORY {
