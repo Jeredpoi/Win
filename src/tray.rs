@@ -198,6 +198,15 @@ fn balloon(h: HWND, title: &str, text: &str) {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
 }
 
+/// Пример уведомления по кнопке в настройках.
+pub fn sample() {
+    STATE.with(|s| {
+        if let Some(s) = s.try_borrow().ok().as_ref().and_then(|s| s.as_ref()) {
+            balloon(s.icon.window_handle() as _, "Так выглядит предупреждение", "Если видите его, уведомления «Тяги» работают");
+        }
+    });
+}
+
 /// Приводит меню, подсказку и сам значок к настоящему положению дел.
 fn refresh() {
     let Some(e) = ENGINE.get() else { return };
@@ -209,7 +218,7 @@ fn refresh() {
             (g.cfg.clone(), tip(&g.cfg, &g.live), s.alerts.step(&g.cfg, &g.live, std::time::Instant::now()))
         };
         // В открытом окне всё и так видно.
-        if let Some((title, text)) = alert.filter(|_| unsafe { GetForegroundWindow() } != HWND_.load(Relaxed) as HWND) {
+        if let Some((title, text)) = alert.filter(|_| !visible() || unsafe { GetForegroundWindow() } != HWND_.load(Relaxed) as HWND) {
             balloon(s.icon.window_handle() as _, title, &text);
         }
         if !s.items.iter().map(|i| (&i.0, &i.1)).eq(cfg.presets.iter().map(|p| (&p.id, &p.name))) {
