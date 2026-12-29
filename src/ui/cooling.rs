@@ -324,7 +324,7 @@ impl App {
                 };
                 let pct = c.value.map_or("–".into(), |v| format!("{:.0}%", ease(ui, r.id.with("pct"), v, 0.8)));
                 let row = rect.shrink2(vec2(12.0, 0.0));
-                let (left, right) = row.split_left_right_at_x(row.right() - 46.0);
+                let (left, right) = row.split_left_right_at_x(row.right() - 52.0);
                 let (name, mid) = left.split_left_right_at_x(left.right() - 92.0);
                 cell(ui, name.with_max_x(name.right() - 6.0), label, if on { bold(16.0) } else { text(16.0) }, p.ink, Align::Min);
                 cell(ui, mid, speed, text(15.0), if stuck { p.hot } else { p.ink }, Align::Max);

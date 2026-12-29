@@ -132,7 +132,7 @@ pub fn history(ui: &mut Ui, rect: Rect, live: &Live, span: &mut usize, target: O
     let rows: [(&str, &str, Color32, Get, bool); 3] = [
         ("Процессор", "°", p.hot, |s| s.cpu, true),
         ("Видео", "°", p.cold, |s| s.gpu, true),
-        ("Вентиляторы", "%", p.muted, |s| Some(s.fans), false),
+        ("Вентиляторы", "%", p.muted, |s| Some(s.fans + 0.0), false),
     ];
     let mut lx = plot.left();
     for (name, unit, color, get, temp) in rows {

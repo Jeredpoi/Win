@@ -132,7 +132,8 @@ impl App {
 
     fn scroll(&mut self, ui: &mut Ui, f: fn(&mut Self, &mut Ui)) {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(820.0);
+            // Справа место под полосу прокрутки, иначе она ложится на переключатели.
+            ui.set_max_width((ui.available_width() - 10.0).min(820.0));
             f(self, ui);
             ui.add_space(30.0);
         });

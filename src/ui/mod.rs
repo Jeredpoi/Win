@@ -258,7 +258,7 @@ impl App {
             if at.elapsed() > life {
                 self.toast = None;
             } else {
-                let (fill, ink) = if *error { (p.hot, p.raised) } else { (p.ink, p.raised) };
+                let (fill, ink) = if *error { (p.hot, if ui.visuals().dark_mode { p.bg } else { p.raised }) } else { (p.ink, p.raised) };
                 Area::new(Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -20.0)).order(Order::Foreground).show(&ctx, |ui| {
                     Frame::new().fill(fill).corner_radius(4.0).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                         ui.set_max_width(620.0);

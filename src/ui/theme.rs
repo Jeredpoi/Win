@@ -27,13 +27,13 @@ const LIGHT: Pal = Pal {
     panel: c(0xD6, 0xDE, 0xD6),
     raised: c(0xE8, 0xED, 0xE6),
     ink: c(0x17, 0x24, 0x20),
-    muted: c(0x4B, 0x5C, 0x55),
+    muted: c(0x43, 0x53, 0x4C),
     line: c(0xA6, 0xB5, 0xAB),
     signal: c(0xF6, 0xC4, 0x1C),
     on_signal: c(0x1B, 0x1A, 0x0C),
-    cold: c(0x14, 0x76, 0xA8),
-    warm: c(0xB3, 0x6E, 0x08),
-    hot: c(0xC0, 0x36, 0x24),
+    cold: c(0x10, 0x64, 0x90),
+    warm: c(0x8A, 0x52, 0x00),
+    hot: c(0xAE, 0x2E, 0x1D),
 };
 const DARK: Pal = Pal {
     bg: c(0x1D, 0x2B, 0x29),
@@ -46,7 +46,7 @@ const DARK: Pal = Pal {
     on_signal: c(0x1B, 0x1A, 0x0C),
     cold: c(0x3F, 0xA3, 0xC6),
     warm: c(0xF0, 0xA8, 0x4A),
-    hot: c(0xE8, 0x67, 0x4E),
+    hot: c(0xF2, 0x94, 0x80),
 };
 
 // Камера корпуса тёмная в обеих темах: на ней видно, как воздух греется.
@@ -171,4 +171,33 @@ pub fn apply(ctx: &Context, t: Theme) {
         Theme::Light => ThemePreference::Light,
         Theme::Dark => ThemePreference::Dark,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Контраст по WCAG.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let [r, g, b, _] = Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_in_both_themes() {
+        for p in [LIGHT, DARK] {
+            for back in [p.bg, p.panel, p.raised] {
+                assert!(contrast(p.ink, back) >= 7.0);
+                assert!(contrast(p.muted, back) >= 4.5, "{back:?}");
+            }
+            for back in [p.panel, p.raised] {
+                assert!(contrast(p.hot, back) >= 4.5, "{back:?} {}", contrast(p.hot, back));
+            }
+            assert!(contrast(p.on_signal, p.signal) >= 7.0);
+        }
+    }
 }

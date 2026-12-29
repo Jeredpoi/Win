@@ -215,20 +215,26 @@ pub fn fold(ui: &mut Ui, id: &str, name: &str, brief: &str, add: impl FnOnce(&mu
 /// Строка настройки: название и пояснение слева, управление справа.
 pub fn setting(ui: &mut Ui, name: &str, note: &str, control: impl FnOnce(&mut Ui)) {
     let p = pal(ui);
-    ui.horizontal(|ui| {
-        let w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2((w - 300.0).max(200.0), 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(name);
-            if !note.is_empty() {
-                hint(ui, note);
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
-    });
+    let w = ui.available_width();
+    let left = (w - 300.0).max(200.0);
+    // Высоту считаем заранее: подпись и управление стоят по одной середине.
+    let g = ui.painter();
+    let title = g.layout(name.into(), text(16.0), p.ink, left);
+    let about = (!note.is_empty()).then(|| g.layout(note.into(), text(15.0), p.muted, left));
+    let tall = title.size().y + about.as_ref().map_or(0.0, |a| a.size().y + 1.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(w, tall.max(32.0)), Sense::hover());
+    r.widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
+    let at = pos2(rect.left(), rect.center().y - tall / 2.0);
+    let next = at + vec2(0.0, title.size().y + 1.0);
+    ui.painter().galley(at, title, p.ink);
+    if let Some(a) = about {
+        ui.painter().galley(next, a, p.muted);
+    }
+    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)), control);
     ui.add_space(4.0);
     let y = ui.cursor().top();
-    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.line.gamma_multiply(0.6)));
+    ui.painter().hline(rect.x_range(), y, Stroke::new(1.0, p.line.gamma_multiply(0.6)));
+    ui.add_space(12.0);
 }
 
 /// Ползунок с подписью и значением над дорожкой.
