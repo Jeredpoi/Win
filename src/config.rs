@@ -228,6 +228,8 @@ pub struct Config {
     pub fans: HashMap<String, Fan>,
     pub app_rules: Vec<AppRule>,
     pub night: Night,
+    /// Человек ответил, что кулера процессора среди вентиляторов нет.
+    pub no_cpu_fan: bool,
     pub eco: EcoMode,
     pub eco_custom: Eco,
     /// Программы, которые всегда работают в режиме эффективности.
@@ -249,6 +251,7 @@ impl Default for Config {
             fans: HashMap::new(),
             app_rules: vec![],
             night: Night::default(),
+            no_cpu_fan: false,
             eco: EcoMode::Off,
             eco_custom: Eco::default(),
             eco_apps: vec![],
@@ -260,6 +263,37 @@ impl Default for Config {
 impl Config {
     pub fn preset(&self, id: &str) -> Option<&Preset> {
         self.presets.iter().find(|p| p.id == id)
+    }
+
+    /// Плата не подписала разъёмы, и кулер процессора затерялся среди корпусных. Возвращает кандидатов.
+    pub fn cpu_fan_suspects(&self) -> Vec<String> {
+        let known = self.fans.values().any(|f| matches!(f.place, Place::Cpu | Place::Pump));
+        if self.no_cpu_fan || known {
+            return vec![];
+        }
+        let mut v: Vec<String> = self.fans.iter().filter(|(_, f)| f.seen && f.place != Place::Gpu).map(|(id, _)| id.clone()).collect();
+        v.sort();
+        v
+    }
+
+    pub fn set_cpu_fan(&mut self, id: &str) {
+        let name = self.free_label("Кулер процессора", Some(id));
+        if let Some(f) = self.fans.get_mut(id) {
+            if f.label.starts_with("Корпусный") {
+                f.label = name;
+            }
+            f.place = Place::Cpu;
+            f.can_stop = false;
+        }
+    }
+
+    fn free_label(&self, want: &str, me: Option<&str>) -> String {
+        let busy = |s: &str| self.fans.iter().any(|(id, f)| Some(id.as_str()) != me && f.label == s);
+        if !busy(want) {
+            return want.into();
+        }
+        let base = want.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+        (2..).map(|n| format!("{base} {n}")).find(|s| !busy(s)).unwrap()
     }
 
     pub fn dir() -> PathBuf {
@@ -304,6 +338,13 @@ impl Config {
         }
         self.eco_custom = self.eco_custom.repaired();
         self.tariff = self.tariff.clamp(0.0, 1000.0);
+        // Одинаковые имена не различить в списке: нумеруем.
+        let mut ids: Vec<String> = self.fans.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            let name = self.free_label(&self.fans[&id].label, Some(&id));
+            self.fans.get_mut(&id).unwrap().label = name;
+        }
         if self.preset(&self.active).is_none() {
             self.active = "bios".into();
         }
@@ -349,6 +390,7 @@ impl Config {
             _ => "Корпусный",
         };
         let label = if num.is_empty() { base.to_string() } else { format!("{base} {num}") };
+        let label = self.free_label(&label, None);
         self.fans.insert(
             c.id.clone(),
             Fan {
@@ -381,6 +423,25 @@ mod tests {
         ] {
             assert_eq!(Limits::for_cpu(name).cpu, t, "{name}");
         }
+    }
+
+    #[test]
+    fn unnamed_cpu_fan_is_asked_about() {
+        let c = |id: &str, name: &str, ty: &str| Control { id: id.into(), name: name.into(), hw_type: ty.into(), rpm: Some(900.0), ..Default::default() };
+        let mut cfg = Config::default();
+        for x in [c("a", "Fan #1", "SuperIO"), c("b", "Fan #3", "SuperIO"), c("g1", "GPU Fan", "GpuNvidia"), c("g2", "GPU Fan", "GpuNvidia")] {
+            cfg.meet(&x);
+        }
+        assert_eq!(cfg.fans["g2"].label, "Видеокарта 2");
+        assert_eq!(cfg.cpu_fan_suspects(), ["a", "b"]);
+        cfg.set_cpu_fan("b");
+        assert_eq!((cfg.fans["b"].place, cfg.fans["b"].label.as_str()), (Place::Cpu, "Кулер процессора"));
+        assert!(cfg.cpu_fan_suspects().is_empty());
+        let same = cfg.clone().repaired();
+        assert_eq!(same.fans, cfg.fans);
+        cfg.fans.get_mut("g2").unwrap().label = "Видеокарта".into();
+        let fixed = cfg.repaired();
+        assert_ne!(fixed.fans["g1"].label, fixed.fans["g2"].label);
     }
 
     #[test]

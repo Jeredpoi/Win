@@ -78,9 +78,43 @@ impl App {
         self.cfg.presets.iter().position(|p| p.id == self.cfg.active).unwrap_or(0)
     }
 
+    /// Плата не сказала, где кулер процессора: помогаем найти его на слух.
+    fn find_cpu_fan(&mut self, ui: &mut Ui) {
+        let list = self.cfg.cpu_fan_suspects();
+        if list.is_empty() {
+            return;
+        }
+        let p = pal(ui);
+        Frame::new().fill(p.panel).corner_radius(6.0).inner_margin(12.0).show(ui, |ui| {
+            ui.label(RichText::new("Где кулер процессора?").font(bold(17.0)));
+            hint(ui, "Плата не подписала разъёмы. Раскрутите вентиляторы по очереди и посмотрите, какой стоит на башне.");
+            let w = 288.0;
+            for id in list {
+                ui.allocate_ui_with_layout(vec2(w, 32.0), Layout::left_to_right(Align::Center), |ui| {
+                    let on = self.live.spinning.as_deref() == Some(&id);
+                    let (r, _) = ui.allocate_exact_size(vec2(w - 190.0, 32.0), Sense::hover());
+                    cell(ui, r, &self.cfg.fans[&id].label, text(15.0), p.ink, Align::Min);
+                    if ui.add_enabled(!on, Button::new(if on { "Крутится" } else { "Раскрутить" })).clicked() {
+                        self.cooling.selected = Some(id.clone());
+                        self.engine.send(Cmd::Spin(id.clone()));
+                    }
+                    if ui.button("Это он").clicked() {
+                        self.cfg.set_cpu_fan(&id);
+                        self.cooling.selected = Some(id.clone());
+                    }
+                });
+            }
+            if ui.button("Среди них его нет").clicked() {
+                self.cfg.no_cpu_fan = true;
+            }
+        });
+        ui.add_space(10.0);
+    }
+
     fn inspector(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         let pi = self.shown_preset();
+        self.find_cpu_fan(ui);
         let Some(id) = self.cooling.selected.clone() else {
             hint(ui, "Когда найдутся вентиляторы, здесь появятся их настройки.");
             self.preset_tools(ui, pi);
@@ -106,7 +140,7 @@ impl App {
         if stalled {
             ui.add(Label::new(RichText::new("Команда есть, а оборотов нет. Проверьте провод и не мешает ли что-то лопастям. Остальные вентиляторы работают чуть быстрее.").color(p.hot)).wrap());
         } else if let Some((why, _)) = why {
-            ui.label(why.text());
+            ui.label(if self.live.spinning.as_deref() == Some(&id) { "Раскручиваю, чтобы вы его узнали" } else { why.text() });
         }
         ui.add_space(6.0);
 
@@ -183,6 +217,9 @@ impl App {
                 ui.selectable_value(&mut fan.place, pl, pl.name());
             }
         });
+        if ui.add_enabled(self.live.spinning.is_none(), Button::new("Раскрутить на пару секунд")).on_hover_text("Чтобы узнать на слух, какой это вентилятор").clicked() {
+            self.engine.send(Cmd::Spin(id.clone()));
+        }
         let mut check = None;
         if fan.place != Place::Pump {
             ui.horizontal(|ui| {
