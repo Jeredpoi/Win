@@ -33,18 +33,18 @@ unsafe fn from_wide(p: *const u16) -> String {
         String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
     }
 }
-fn last_error() -> String {
+pub(super) fn last_error() -> String {
     std::io::Error::last_os_error().to_string()
 }
 
 /// Программа из System32 по полному пути: мы работаем от администратора, искать по PATH нельзя.
-fn system(exe: &str) -> Command {
+pub(super) fn system(exe: &str) -> Command {
     let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or(r"C:\Windows".into());
     let mut c = Command::new(root.join("System32").join(exe));
     c.creation_flags(NO_WINDOW);
     c
 }
-fn run(c: &mut Command) -> Res<()> {
+pub(super) fn run(c: &mut Command) -> Res<()> {
     match c.output() {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!("Windows отказала, код {}", o.status.code().unwrap_or(-1))),
@@ -59,7 +59,7 @@ fn powershell(script: &str) -> Command {
 
 // ---- Питание
 
-fn guid_text(g: &GUID) -> String {
+pub(super) fn guid_text(g: &GUID) -> String {
     let d = g.data4;
     format!(
         "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -67,7 +67,7 @@ fn guid_text(g: &GUID) -> String {
     )
 }
 
-fn plan_guids() -> Vec<GUID> {
+pub(super) fn plan_guids() -> Vec<GUID> {
     let mut out = vec![];
     for i in 0..64 {
         let mut g = GUID::from_u128(0);

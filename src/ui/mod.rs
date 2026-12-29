@@ -1,6 +1,7 @@
 mod case;
 mod charts;
 mod cooling;
+mod energy;
 mod pages;
 pub mod theme;
 mod widgets;
@@ -18,6 +19,7 @@ use widgets::*;
 pub enum Page {
     Cooling,
     Sensors,
+    Energy,
     Processes,
     Startup,
     Services,
@@ -31,7 +33,7 @@ pub enum Page {
 
 /// Группы в меню: железо, программы, система, сама «Тяга».
 const NAV: [&[(Page, &str)]; 4] = [
-    &[(Page::Cooling, "Охлаждение"), (Page::Sensors, "Датчики")],
+    &[(Page::Cooling, "Охлаждение"), (Page::Sensors, "Датчики"), (Page::Energy, "Энергия")],
     &[
         (Page::Processes, "Процессы"),
         (Page::Startup, "Автозапуск"),
@@ -63,6 +65,7 @@ pub struct App {
     act: Job<Res<String>>,
     cooling: cooling::State,
     pages: pages::State,
+    energy: energy::State,
     #[cfg(windows)]
     tray: Option<crate::tray::Tray>,
 }
@@ -88,6 +91,7 @@ impl App {
             act: Job::default(),
             cooling: Default::default(),
             pages: Default::default(),
+            energy: Default::default(),
         }
     }
 
@@ -266,9 +270,10 @@ impl eframe::App for App {
                 Err(e) => self.say(e, true),
             }
             self.pages.reload();
+            self.energy.reload();
         }
         let before = self.cfg.clone();
-        self.engine.want_procs.store(matches!(self.page, Page::Processes | Page::Rules), Relaxed);
+        self.engine.want_procs.store(matches!(self.page, Page::Processes | Page::Rules | Page::Energy), Relaxed);
 
         let p = pal(ui);
         Panel::left("nav").exact_size(172.0).resizable(false).show_separator_line(false).frame(Frame::new().fill(p.bg)).show(ui, |ui| self.nav(ui));

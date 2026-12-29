@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{Curve, Mode, Place, Preset, Source};
 use crate::engine::Calibration;
+use crate::sys::energy::EcoMode;
 
 #[derive(Default)]
 pub struct State {
@@ -223,6 +224,13 @@ impl App {
             ui.selectable_value(&mut pr.power_plan, None, "План питания не менять");
             for p in &plans {
                 ui.selectable_value(&mut pr.power_plan, Some(p.guid.clone()), &p.name);
+            }
+        });
+        let own = "Общая настройка экономии";
+        ComboBox::from_id_salt("eco").width(ui.available_width() - 8.0).selected_text(pr.eco.map_or(own, |m| m.name())).show_ui(ui, |ui| {
+            ui.selectable_value(&mut pr.eco, None, own);
+            for m in EcoMode::ALL {
+                ui.selectable_value(&mut pr.eco, Some(m), m.name());
             }
         });
         if let Some(b) = Preset::builtin().into_iter().find(|b| b.id == pr.id) {

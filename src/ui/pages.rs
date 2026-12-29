@@ -84,7 +84,7 @@ impl State {
     }
 }
 
-fn load<T: Send + 'static>(j: &mut Job<T>, ctx: &Context, f: impl FnOnce() -> T + Send + 'static) {
+pub(super) fn load<T: Send + 'static>(j: &mut Job<T>, ctx: &Context, f: impl FnOnce() -> T + Send + 'static) {
     if j.untouched() {
         j.start(ctx, f);
     }
@@ -115,6 +115,7 @@ impl App {
         match self.page {
             Page::Cooling => {}
             Page::Sensors => self.sensors(ui),
+            Page::Energy => self.scroll(ui, Self::energy),
             Page::Processes => self.processes(ui),
             Page::Startup => self.startup(ui),
             Page::Services => self.services(ui),
