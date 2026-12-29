@@ -11,7 +11,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT, WAIT_OBJECT_0};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, NIF_INFO, NIIF_WARNING, NIM_MODIFY, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static HWND_: AtomicIsize = AtomicIsize::new(0);
@@ -30,6 +30,7 @@ struct State {
     items: Items,
     tip: String,
     ticks: u32,
+    alerts: crate::alerts::Alerts,
 }
 
 thread_local! {
@@ -177,16 +178,40 @@ fn tip(cfg: &Config, live: &Live) -> String {
     s
 }
 
+/// Уведомление Windows от имени значка.
+fn balloon(h: HWND, title: &str, text: &str) {
+    fn put(to: &mut [u16], s: &str) {
+        let room = to.len() - 1;
+        for (a, b) in to[..room].iter_mut().zip(s.encode_utf16()) {
+            *a = b;
+        }
+    }
+    let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    d.hWnd = h;
+    // Значок у нас один, а tray-icon нумерует их с единицы.
+    d.uID = 1;
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_WARNING;
+    put(&mut d.szInfoTitle, title);
+    put(&mut d.szInfo, text);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+}
+
 /// Приводит меню, подсказку и сам значок к настоящему положению дел.
 fn refresh() {
     let Some(e) = ENGINE.get() else { return };
-    let (cfg, tip) = {
-        let g = e.lock();
-        (g.cfg.clone(), tip(&g.cfg, &g.live))
-    };
     STATE.with(|s| {
         let Ok(mut s) = s.try_borrow_mut() else { return };
         let Some(s) = s.as_mut() else { return };
+        let (cfg, tip, alert) = {
+            let g = e.lock();
+            (g.cfg.clone(), tip(&g.cfg, &g.live), s.alerts.step(&g.cfg, &g.live, std::time::Instant::now()))
+        };
+        // В открытом окне всё и так видно.
+        if let Some((title, text)) = alert.filter(|_| unsafe { GetForegroundWindow() } != HWND_.load(Relaxed) as HWND) {
+            balloon(s.icon.window_handle() as _, title, &text);
+        }
         if !s.items.iter().map(|i| (&i.0, &i.1)).eq(cfg.presets.iter().map(|p| (&p.id, &p.name))) {
             let (m, items) = menu(&cfg);
             s.icon.set_menu(Some(Box::new(m)));
@@ -256,7 +281,7 @@ impl Tray {
             HIDDEN.store(false, Relaxed);
             return None;
         };
-        STATE.with(|s| *s.borrow_mut() = Some(State { icon, items, tip: String::new(), ticks: 0 }));
+        STATE.with(|s| *s.borrow_mut() = Some(State { icon, items, tip: String::new(), ticks: 0, alerts: Default::default() }));
         unsafe { SetTimer(null_mut(), 0, 3000, Some(tick)) };
 
         let ctx = cc.egui_ctx.clone();

@@ -165,6 +165,8 @@ pub enum Why {
     Floor,
     /// Чипам хватает, но тёплый воздух из корпуса надо выгнать.
     Air,
+    /// Нагрузка кончилась, а корпус ещё горячий.
+    Purge,
     Ceiling,
     /// Быстрее крутить можно, но холоднее почти не станет.
     Enough,
@@ -197,6 +199,7 @@ impl Why {
             Why::Cooling => "Остывает, плавно сбавляю",
             Why::Floor => "Прохладно, хватает минимума",
             Why::Air => "Чипам прохладно, выдуваю тепло из корпуса",
+            Why::Purge => "Нагрузка кончилась, выдуваю тепло из корпуса",
             Why::Ceiling => "Упёрся в верхний предел пресета",
             Why::Enough => "Быстрее почти не поможет, поэтому тише",
             Why::Memory => "Греется память видеокарты, прибавляю",
@@ -508,7 +511,9 @@ impl FanState {
         // Видеокарты изготовители останавливают около 50 градусов, корпусным хватает запаса до цели.
         let watts = c.inp.gpu_w.unwrap_or(0.0);
         let case = !matches!(place, Place::Cpu | Place::Pump | Place::Gpu);
-        let heat = self.heat.map_or(c.inp.heat(), |h| h + (c.inp.heat() - h) * (dt / 30.0).min(1.0));
+        // Греется корпус быстрее, чем остывает: металл, стекло и плата отдают тепло ещё минуты после игры.
+        let watt = c.inp.heat();
+        let heat = self.heat.map_or(watt, |h| h + (watt - h) * (dt / if watt > h { 30.0 } else { 150.0 }).min(1.0));
         self.heat = Some(heat);
         let airing = case && s.air > 0.0;
         // Накопители NVMe сбрасывают скорость градусах на 80, а своего вентилятора у них нет.
@@ -577,7 +582,7 @@ impl FanState {
         let out = out.max(air);
         let cur = self.out.map_or(out, |o| o - c.fan.trim);
         self.why = if blowing && t < target + 3.0 {
-            if for_disk { Why::Disk } else { Why::Air }
+            if for_disk { Why::Disk } else if heat > watt * 1.5 + 30.0 { Why::Purge } else { Why::Air }
         } else if spiking {
             Why::Spike
         } else if self.cut > 0.0 && out >= roof - 0.5 && t > target + 1.0 {

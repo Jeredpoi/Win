@@ -2,6 +2,7 @@ mod case;
 mod charts;
 mod cooling;
 mod energy;
+mod lap;
 mod network;
 mod pages;
 pub mod theme;
@@ -223,7 +224,7 @@ impl App {
             Link::Failed(e) => (e.clone(), false),
             Link::Starting => ("Ищу датчики и вентиляторы. Первый раз это занимает до минуты.".into(), false),
             Link::Ok if !self.live.frame.driver => {
-                ("Нужен драйвер PawnIO 2.1 или новее. Без него видна только видеокарта, а кулером и корпусными вентиляторами управлять нельзя.".into(), true)
+                ((if self.live.frame.laptop.is_some() { "Нужен драйвер PawnIO 2.1 или новее. Без него не видно температуру процессора." } else { "Нужен драйвер PawnIO 2.1 или новее. Без него видна только видеокарта, а кулером и корпусными вентиляторами управлять нельзя." }).into(), true)
             }
             Link::Ok if self.live.critical => {
                 ("Перегрев. Вентиляторы на полном ходу, пока железо не остынет.".into(), false)

@@ -265,6 +265,21 @@ fn waves_in_a_game_do_not_pump_the_fans() {
     }
 }
 
+/// После игры корпусный ещё минуты гонит тепло, потом затихает. Кулеру процессора это ни к чему.
+#[test]
+fn case_is_aired_after_a_game() {
+    let mut d = Desk::new(PC, 1);
+    d.go(1800, |_| GAME);
+    let soon = d.go(120, |_| IDLE);
+    let why = d.st[2].why;
+    let later = {
+        d.go(780, |_| IDLE);
+        d.go(300, |_| IDLE)
+    };
+    assert!(soon.avg[2] > later.avg[2] + 6.0 && why == Why::Purge, "{soon:?} {why:?} {later:?}");
+    assert!(soon.turns[2] <= 1 && later.travel[2] < 1.0, "{soon:?} {later:?}");
+}
+
 /// Накопитель перегрелся в простое: корпусный помогает, кулер процессора ни при чём.
 #[test]
 fn hot_drive_calls_case_fans() {

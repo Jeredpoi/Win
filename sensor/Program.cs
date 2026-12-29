@@ -1,7 +1,7 @@
 // Помощник: читает датчики и крутит вентиляторы через LibreHardwareMonitorLib.
 //
 // stdout: одна JSON-строка в секунду.
-// stdin:  set <id> <процент> | auto <id> | ping | quit
+// stdin:  set <id> <процент> | auto <id> | laptop <режим|auto> <0|1> | ping | quit
 //
 // Если stdin закрылся, основная программа замолчала, опрос железа завис, ПК уходит в сон
 // или человек выходит из Windows, все вентиляторы возвращаются под управление BIOS.
@@ -70,6 +70,7 @@ static class Program
             SystemEvents.PowerModeChanged += (_, e) => { if (e.Mode == PowerModes.Suspend) LetGo(5000); };
         }
         catch (Exception e) { Console.Error.WriteLine(e.Message); }
+        Laptop.Start();
         new Thread(ReadCommands) { IsBackground = true }.Start();
         using var watchdog = new Timer(_ => Check(), null, 1000, 1000);
 
@@ -104,6 +105,7 @@ static class Program
         }
         // Без этого необработанная ошибка уронила бы процесс, не вернув вентиляторы.
         catch (Exception e) { Console.Error.WriteLine(e.Message); }
+        Laptop.Stop();
         lock (Gate)
         {
             ReleaseAll();
@@ -175,6 +177,7 @@ static class Program
                 var p = line.Trim().Split(' ');
                 if (p[0] == "quit") break;
                 Volatile.Write(ref lastCommand, Environment.TickCount);
+                if (p[0] == "laptop" && p.Length == 3) { Laptop.Want(p[1], p[2] == "1"); continue; }
                 float? want = null;
                 if (p[0] == "set" && p.Length == 3 && float.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var v)
                     && !float.IsNaN(v)) want = v;
@@ -312,7 +315,7 @@ static class Program
             }
         }
         return "{\"driver\":" + (PawnIo.IsInstalled && PawnIo.Version >= new Version(2, 1) ? "true" : "false")
-            + ",\"lost\":" + (lost ? "true" : "false") + ",\"sensors\":[" + string.Join(",", sensors) + "],\"controls\":[" + string.Join(",", controls) + "]}";
+            + ",\"lost\":" + (lost ? "true" : "false") + ",\"sensors\":[" + string.Join(",", sensors) + "],\"controls\":[" + string.Join(",", controls) + "]" + (Laptop.Json is string l ? ",\"laptop\":" + l : "") + "}";
     }
 
     static void Emit(string line) { Console.Out.WriteLine(line); Console.Out.Flush(); }
@@ -320,7 +323,7 @@ static class Program
     static string Num(float? v) => v is float f && !float.IsNaN(f) && !float.IsInfinity(f)
         ? f.ToString("0.###", CultureInfo.InvariantCulture) : "null";
 
-    static string Str(string s)
+    internal static string Str(string s)
     {
         var b = new StringBuilder("\"");
         foreach (var c in s ?? "")

@@ -4,6 +4,7 @@ use crate::control::{Ctx, FanState, Inputs, Learned, Why};
 use crate::hw::{Backend, Frame, Link};
 use crate::sys::{self, energy};
 use crate::beat::{self, Beat};
+use crate::laptop::{Chooser, LapWhy, Wish};
 use crate::health::{Chip, Health, Trend};
 use crate::trial::{Effect, Next, Trial};
 use crate::usage::{self, Usage};
@@ -110,6 +111,10 @@ pub struct Live {
     pub wall: Option<f32>,
     /// ПК занят, и общая экономия отступила.
     pub busy: bool,
+    /// Чего просим у прошивки ноутбука и почему.
+    pub lap: (Wish, LapWhy),
+    /// Самые высокие обороты вентиляторов ноутбука, что мы видели.
+    pub lap_top: f32,
 }
 
 pub enum Cmd {
@@ -127,6 +132,8 @@ pub enum Cmd {
     /// ПК почистили: сравнивать температуры заново.
     Cleaned,
     RestartSensors,
+    /// Снова включить на ноутбуке режим пресета.
+    LaptopAgain,
     Log(bool),
     Stop(Sender<()>),
 }
@@ -194,15 +201,17 @@ impl Frozen {
 
 /// Ниже 15% не проверяем: меньше 20% мы вентиляторам и так не даём, а стоящий кулер только греет.
 const CALIB_STEPS: [f32; 9] = [100.0, 80.0, 60.0, 50.0, 40.0, 30.0, 25.0, 20.0, 15.0];
+/// Столько дают вентиляторы обычного игрового ноутбука на полном ходу.
+const LAP_TOP: f32 = 5000.0;
 /// Сколько секунд ждать оборотов, прежде чем считать вентилятор вставшим.
 const STALL_AFTER: f32 = 10.0;
 /// Сколько секунд ждать на каждой ступени: самое меньшее и самое большее.
 const CALIB_WAIT: f32 = 4.0;
 const CALIB_LIMIT: f32 = 12.0;
 
-impl Engine {
-    pub fn start(backend: Box<dyn Backend>, cfg: Config, persist: bool) -> Self {
-        let live = Live {
+impl Live {
+    pub fn new(preset: String) -> Self {
+        Self {
             link: Link::Starting,
             frame: Frame::default(),
             inputs: Inputs::default(),
@@ -214,7 +223,7 @@ impl Engine {
             volumes: vec![],
             nics: vec![],
             info: Info::default(),
-            preset: cfg.active.clone(),
+            preset,
             reason: None,
             critical: false,
             why: HashMap::new(),
@@ -233,7 +242,15 @@ impl Engine {
             today: 0,
             wall: None,
             busy: false,
-        };
+            lap: Default::default(),
+            lap_top: LAP_TOP,
+        }
+    }
+}
+
+impl Engine {
+    pub fn start(backend: Box<dyn Backend>, cfg: Config, persist: bool) -> Self {
+        let live = Live::new(cfg.active.clone());
         let shared = Arc::new(Mutex::new(Shared { cfg, live, note: None }));
         let (tx, rx) = channel();
         let e = Self { shared, tx, want_procs: Arc::default() };
@@ -300,6 +317,8 @@ struct Worker {
     trial: Option<Trial>,
     /// Сколько показаний подряд каналы карты идут с разной скоростью.
     uneven: u32,
+    chooser: Chooser,
+    lap_sent: Option<Wish>,
     beat: Beat,
     health: Health,
     last_frame: Option<Instant>,
@@ -351,6 +370,8 @@ impl Worker {
             queue: None,
             trial: None,
             uneven: 0,
+            chooser: Chooser::default(),
+            lap_sent: None,
             beat: Beat::default(),
             health: if persist { Health::load() } else { Health::demo(today) },
             last_frame: None,
@@ -397,6 +418,7 @@ impl Worker {
                 // Плата забыла указания, а помощник об этом не знает: начинаем с ним заново.
                 self.fans.clear();
                 self.sent.clear();
+                self.lap_sent = None;
                 self.calib = None;
                 self.queue = None;
                 self.trial = None;
@@ -462,8 +484,10 @@ impl Worker {
             // Раскрутка испортила бы замер.
             Cmd::Spin(_) if self.calib.is_some() => self.note("Сейчас идёт проверка, раскрутить можно после неё", false),
             Cmd::Spin(fan) => self.spin = Some((fan, Instant::now() + Duration::from_secs(8))),
+            Cmd::LaptopAgain => self.lap_sent = None,
             Cmd::RestartSensors => {
                 self.sent.clear();
+                self.lap_sent = None;
                 self.hw.restart();
             }
             Cmd::Log(on) => self.set_log(on),
@@ -649,6 +673,7 @@ impl Worker {
         if link != Link::Ok {
             // Новый помощник начнёт с чистого листа: BIOS управляет всем.
             self.sent.clear();
+            self.lap_sent = None;
         }
 
         let (id, reason) = self.choose_preset(&cfg);
@@ -795,6 +820,19 @@ impl Worker {
             }
         }
 
+        let mut lap = None;
+        let mut lap_top = 0f32;
+        if let Some(l) = frame.laptop.as_ref().filter(|_| got) {
+            let (w, why) = self.chooser.step(preset, l, &inputs, dt);
+            // Повторяем только новое: режим, который человек сменил клавишами ноутбука, не перебиваем.
+            if !l.modes.is_empty() && self.lap_sent != Some(w) && (w != Wish::default() || self.lap_sent.is_some()) {
+                self.hw.laptop(w);
+                self.lap_sent = Some(w);
+            }
+            lap = Some((w, why));
+            lap_top = l.fans.iter().map(|f| f.rpm).fold(0.0, f32::max);
+        }
+
         if got && self.odd == 0.0 {
             let spins: Vec<beat::Spin> = frame.controls.iter().filter_map(|c| {
                 let f = cfg.fans.get(&c.id).filter(|f| f.seen && f.place != Place::Gpu)?;
@@ -803,7 +841,11 @@ impl Worker {
             }).collect();
             self.beat.step(&spins, dt);
         }
-        let spinning: Vec<f32> = frame.controls.iter().filter(|c| cfg.fans.get(&c.id).is_some_and(|f| f.seen)).filter_map(|c| c.value).collect();
+        let top = self.e.lock().live.lap_top.max(lap_top);
+        let mut spinning: Vec<f32> = frame.controls.iter().filter(|c| cfg.fans.get(&c.id).is_some_and(|f| f.seen)).filter_map(|c| c.value).collect();
+        if let Some(l) = &frame.laptop {
+            spinning.extend(l.fans.iter().map(|f| f.rpm / top * 100.0));
+        }
         let sample = Sample { cpu: inputs.cpu, gpu: inputs.gpu, fans: spinning.iter().sum::<f32>() / spinning.len().max(1) as f32,
             watts: inputs.cpu_w.zip(inputs.gpu_w).map(|(a, b)| a + b).or(inputs.cpu_w).or(inputs.gpu_w),
         };
@@ -845,6 +887,10 @@ impl Worker {
         live.usage = Arc::new(self.usage.clone());
         live.today = today;
         live.busy = busy;
+        live.lap_top = top;
+        if let Some(l) = lap {
+            live.lap = l;
+        }
         live.wall = wall;
         live.trial = self.trial.as_ref().map(Trial::progress);
         live.health = [self.health.trend(Chip::Cpu, today), self.health.trend(Chip::Gpu, today)];

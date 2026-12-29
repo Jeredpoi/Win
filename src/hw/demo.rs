@@ -20,6 +20,7 @@ pub struct Demo {
     pub cpu_load: f32,
     pub gpu_load: f32,
     t: f32,
+    lap: Option<Laptop>,
     last: Option<Instant>,
 }
 
@@ -42,14 +43,54 @@ impl Default for Demo {
             cpu_load: 15.0,
             gpu_load: 10.0,
             t: 0.0,
+            lap: None,
             last: None,
         }
     }
 }
 
 impl Demo {
+    /// Игровой ноутбук: своих разъёмов нет, всем правит прошивка.
+    pub fn laptop() -> Self {
+        use crate::laptop::{LapFan, LapMode::*};
+        let fan = |name: &str| LapFan { name: name.into(), rpm: 1900.0 };
+        let lap = Laptop {
+            maker: "LENOVO".into(),
+            model: "Legion 5 15ACH6H".into(),
+            fans: vec![fan("Процессор"), fan("Видеокарта")],
+            modes: vec![Quiet, Balanced, Performance],
+            mode: Some(Balanced),
+            full: Some(false),
+            ac: true,
+            battery: Some(86.0),
+        };
+        Self { fans: vec![], lap: Some(lap), ..Default::default() }
+    }
+
+    fn step_laptop(&mut self, dt: f32) {
+        use crate::laptop::LapMode::*;
+        let Some(l) = &mut self.lap else { return };
+        let (top, power) = match (l.full, l.mode) {
+            (Some(true), _) => (5200.0, 1.1),
+            (_, Some(Quiet)) => (2700.0, 0.7),
+            (_, Some(Performance)) => (4600.0, 1.1),
+            _ => (3700.0, 0.9),
+        };
+        let full = l.full == Some(true);
+        for (f, t) in l.fans.iter_mut().zip([self.cpu, self.gpu]) {
+            let want = if full { top } else { top * ((t - 42.0) / 40.0).clamp(0.0, 1.0) };
+            f.rpm += (want - f.rpm) * (dt / 2.5).min(1.0);
+        }
+        let flow = l.fans.iter().map(|f| f.rpm / 5200.0).sum::<f32>() / 2.0;
+        self.cpu += (38.0 + self.cpu_load * power * (0.95 - 0.5 * flow) - self.cpu) * (dt / 10.0).min(1.0);
+        self.gpu += (38.0 + self.gpu_load * power * (0.72 - 0.4 * flow) - self.gpu) * (dt / 16.0).min(1.0);
+    }
+
     pub fn step(&mut self, dt: f32) {
         self.t += dt;
+        if self.lap.is_some() {
+            return self.step_laptop(dt);
+        }
         for f in &mut self.fans {
             let bios = if f.gpu { (self.gpu - 45.0) * 1.8 } else { 30.0 + (self.cpu - 45.0) * 1.3 };
             f.pct = self.forced.get(f.id).copied().unwrap_or(bios.clamp(0.0, 100.0));
@@ -83,7 +124,10 @@ impl Demo {
             kind: kind.into(),
             value: Some(v),
         };
-        let (cpu, gpu, mb) = ("AMD Ryzen 7 7800X3D", "NVIDIA GeForce RTX 4070 SUPER", "Nuvoton NCT6799D");
+        let (mut cpu, mut gpu, mb) = ("AMD Ryzen 7 7800X3D", "NVIDIA GeForce RTX 4070 SUPER", "Nuvoton NCT6799D");
+        if self.lap.is_some() {
+            (cpu, gpu) = ("AMD Ryzen 7 5800H", "NVIDIA GeForce RTX 3060 Laptop GPU");
+        }
         let sensors = vec![
             s("/demo/cpu/t", "Core (Tctl/Tdie)", cpu, "Cpu", "Temperature", self.cpu),
             s("/demo/cpu/p", "Package", cpu, "Cpu", "Power", 28.0 + self.cpu_load * 0.7),
@@ -111,7 +155,7 @@ impl Demo {
                 rpm: Some(if f.rpm < 40.0 { 0.0 } else { f.rpm }),
             })
             .collect();
-        Frame { driver: true, sensors, controls, error: None, lost: false }
+        Frame { driver: true, sensors, controls, error: None, lost: false, laptop: self.lap.clone() }
     }
 }
 
@@ -128,6 +172,11 @@ impl Backend for Demo {
             Some(p) => self.forced.insert(id.into(), p),
             None => self.forced.remove(id),
         };
+    }
+    fn laptop(&mut self, w: Wish) {
+        if let Some(l) = &mut self.lap {
+            (l.mode, l.full) = (w.mode.or(Some(crate::laptop::LapMode::Balanced)), Some(w.full));
+        }
     }
     fn link(&self) -> Link {
         Link::Ok

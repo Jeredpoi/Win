@@ -66,6 +66,9 @@ pub struct Preset {
     /// Режим экономии вместе с пресетом. `None` значит «как выбрано на странице «Энергия»».
     #[serde(default)]
     pub eco: Option<EcoMode>,
+    /// Что включать на ноутбуке. `None` значит «по смыслу пресета».
+    #[serde(default)]
+    pub laptop: Option<crate::laptop::Wish>,
 }
 
 impl Preset {
@@ -82,6 +85,7 @@ impl Preset {
             fans: HashMap::new(),
             power_plan: None,
             eco: None,
+            laptop: None,
         };
         vec![
             p("quiet", "Тихий", Mode::Smart, 74.0, 20.0, 55.0, 0.2, 0.5),
@@ -240,6 +244,8 @@ pub struct Config {
     pub theme: Theme,
     pub animate: bool,
     pub close_to_tray: bool,
+    /// Предупреждать из трея о перегреве и вставшем вентиляторе.
+    pub alerts: bool,
     /// Пусто: подбираем по модели процессора.
     pub limits: Option<Limits>,
     pub active: String,
@@ -273,6 +279,7 @@ impl Default for Config {
             theme: Theme::System,
             animate: true,
             close_to_tray: true,
+            alerts: true,
             limits: None,
             // Пока человек сам не выбрал пресет, железо не трогаем.
             active: "bios".into(),

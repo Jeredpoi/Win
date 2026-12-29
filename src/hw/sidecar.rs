@@ -167,6 +167,10 @@ impl Backend for Sidecar {
         }
     }
 
+    fn laptop(&mut self, w: Wish) {
+        self.send(&format!("laptop {} {}", w.mode.map_or("auto", |m| m.code()), w.full as u8));
+    }
+
     fn link(&self) -> Link {
         self.link.clone()
     }

@@ -1,11 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod alerts;
 mod beat;
 mod config;
 mod control;
 mod engine;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod health;
+mod laptop;
 mod hw;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sys;
@@ -174,10 +177,11 @@ fn main() -> eframe::Result {
     std::panic::set_hook(Box::new(|p| {
         let _ = std::fs::write(Config::dir().join("crash.txt"), format!("{}\n{p}\n", sys::stamp()));
     }));
+    let pretend = || if has("--laptop") { hw::demo::Demo::laptop() } else { hw::demo::Demo::default() };
     #[cfg(windows)]
-    let backend: Box<dyn hw::Backend> = if demo { Box::new(hw::demo::Demo::default()) } else { Box::new(hw::sidecar::Sidecar::new()) };
+    let backend: Box<dyn hw::Backend> = if demo { Box::new(pretend()) } else { Box::new(hw::sidecar::Sidecar::new()) };
     #[cfg(not(windows))]
-    let backend: Box<dyn hw::Backend> = Box::new(hw::demo::Demo::default());
+    let backend: Box<dyn hw::Backend> = Box::new(pretend());
     let engine = engine::Engine::start(backend, cfg, !demo);
 
     #[cfg(windows)]

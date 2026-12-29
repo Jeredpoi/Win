@@ -10,6 +10,7 @@ pub struct State {
     /// Ищем разъём передних вентиляторов.
     finding: bool,
     case: case::CaseView,
+    lap: lap::LapView,
     selected: Option<String>,
     rename: Option<String>,
     renaming: bool,
@@ -46,13 +47,21 @@ impl App {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     ui.set_max_width(312.0);
                     ui.add_space(16.0);
-                    self.inspector(ui);
+                    if self.live.frame.laptop.is_some() {
+                        self.laptop_panel(ui);
+                    } else {
+                        self.inspector(ui);
+                    }
                     ui.add_space(12.0);
                 });
             });
         let all = ui.available_rect_before_wrap();
         let strip = charts::height(all.width() - 40.0);
         let (scheme, hist) = all.split_top_bottom_at_y(all.bottom() - strip);
+        if self.live.frame.laptop.is_some() {
+            self.cooling.lap.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, self.step);
+            return charts::history(ui, hist.shrink2(vec2(20.0, 8.0)), &self.live, self.cooling.span.get_or_insert(300), None);
+        }
         self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.step);
         let preset = self.cfg.preset(&self.live.preset);
         let target = preset.filter(|p| p.default_mode == Mode::Smart || p.fans.values().any(|m| *m == Mode::Smart)).map(|p| p.smart.target);
@@ -89,6 +98,7 @@ impl App {
                     let name = self.cfg.preset(&self.live.preset).map(|p| p.name.as_str()).unwrap_or_default();
                     format!("Сейчас работает «{name}»: {why}. Потом вернётся «{}».", mine.name)
                 }
+                None if self.live.frame.laptop.is_some() => lap::about(mine.laptop.unwrap_or_else(|| crate::laptop::stock(mine))).into(),
                 None => about(mine),
             };
             hint(ui, line);
@@ -125,7 +135,7 @@ impl App {
 
     // ---- Что сделать сейчас. Не больше одного дела за раз.
 
-    fn todo(&mut self, ui: &mut Ui) {
+    pub(super) fn todo(&mut self, ui: &mut Ui) {
         if self.live.trial.is_some() {
             return block(ui, |ui| self.trial_progress(ui));
         }
@@ -799,7 +809,7 @@ impl App {
         });
     }
 
-    fn preset_tools(&mut self, ui: &mut Ui, pi: usize) {
+    pub(super) fn preset_tools(&mut self, ui: &mut Ui, pi: usize) {
         let pr = &self.cfg.presets[pi];
         let (title, stock) = (format!("Пресет «{}»", pr.name), Preset::builtin().into_iter().find(|b| b.id == pr.id));
         let brief = match &stock {

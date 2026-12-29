@@ -3,6 +3,7 @@ pub mod demo;
 #[cfg(windows)]
 pub mod sidecar;
 
+use crate::laptop::{Laptop, Wish};
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -40,6 +41,8 @@ pub struct Frame {
     pub error: Option<String>,
     /// Прошлый помощник упал, не вернув вентиляторы платы: BIOS получит их только после перезагрузки.
     pub lost: bool,
+    /// Есть только на ноутбуке.
+    pub laptop: Option<Laptop>,
 }
 
 impl Frame {
@@ -150,6 +153,8 @@ pub trait Backend: Send {
     fn poll(&mut self) -> Option<Frame>;
     /// `None` возвращает вентилятор под управление BIOS.
     fn set(&mut self, id: &str, percent: Option<f32>);
+    /// Режим прошивки ноутбука.
+    fn laptop(&mut self, _: Wish) {}
     fn link(&self) -> Link;
     /// Вернуть управление BIOS уже не выйдет: помощник упал и не успел запомнить исходное состояние.
     fn bios_lost(&self) -> bool {
