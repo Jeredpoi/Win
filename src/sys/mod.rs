@@ -1,5 +1,6 @@
 //! Всё системное, кроме железа. `win` работает с Windows, `stub` даёт примеры для --demo на других ОС.
 pub mod clean;
+pub mod energy;
 #[cfg(not(windows))]
 mod stub;
 #[cfg(windows)]

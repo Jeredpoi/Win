@@ -2,7 +2,8 @@
 use crate::config::{Limits, Config, Mode, Place};
 use crate::control::{Ctx, FanState, Inputs, Learned, Why};
 use crate::hw::{Backend, Frame, Link};
-use crate::sys;
+use crate::sys::{self, energy};
+use crate::usage::{self, Usage};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -91,6 +92,9 @@ pub struct Live {
     pub calibration: Option<Calibration>,
     pub logging: bool,
     pub uptime: u64,
+    /// Расход энергии по дням и номер сегодняшнего дня.
+    pub usage: Arc<Usage>,
+    pub today: i64,
 }
 
 pub enum Cmd {
@@ -153,6 +157,8 @@ impl Engine {
             calibration: None,
             logging: false,
             uptime: 0,
+            usage: Arc::default(),
+            today: 0,
         };
         let shared = Arc::new(Mutex::new(Shared { cfg, live, note: None }));
         let (tx, rx) = channel();
@@ -198,7 +204,10 @@ struct Worker {
     calib: Option<Calib>,
     last_frame: Option<Instant>,
     saved: Config,
-    plan: Option<String>,
+    /// Питание меняет отдельный поток. В демо его нет.
+    power: Option<energy::Keeper>,
+    eco_apps: energy::Apps,
+    usage: Usage,
     log: Option<std::fs::File>,
     tick: u64,
 }
@@ -211,6 +220,9 @@ impl Worker {
             .filter(|_| persist)
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let me = e.clone();
+        let power = persist.then(|| energy::Keeper::start(energy::Real, move |s| me.lock().note = Some((s, true))));
+        let today = usage::day_of(&sys::stamp()).unwrap_or(0);
         Self {
             e,
             hw,
@@ -229,7 +241,9 @@ impl Worker {
             calib: None,
             last_frame: None,
             saved,
-            plan: None,
+            power,
+            eco_apps: Default::default(),
+            usage: if persist { Usage::load() } else { Usage::demo(today) },
             log: None,
             tick: 0,
         }
@@ -245,7 +259,12 @@ impl Worker {
                     Cmd::Stop(done) => {
                         self.save();
                         self.save_memory();
+                        self.save_usage();
                         drop(self.hw);
+                        self.eco_apps.release(energy::efficiency);
+                        if let Some(p) = self.power {
+                            p.finish(Duration::from_secs(2));
+                        }
                         let _ = done.send(());
                         return;
                     }
@@ -269,6 +288,7 @@ impl Worker {
             self.save();
             if self.tick % 120 == 119 {
                 self.save_memory();
+                self.save_usage();
             }
             self.tick += 1;
         }
@@ -341,7 +361,10 @@ impl Worker {
     }
 
     fn system(&mut self) {
-        let rules = !self.e.lock().cfg.app_rules.is_empty();
+        let (rules, eco_apps) = {
+            let g = self.e.lock();
+            (!g.cfg.app_rules.is_empty() || !g.cfg.eco_apps.is_empty() || !self.eco_apps.is_empty(), g.cfg.eco_apps.clone())
+        };
         let procs = self.e.want_procs.load(Relaxed);
         if let Some(s) = &mut self.sys {
             s.refresh_cpu_all();
@@ -352,6 +375,12 @@ impl Worker {
                     kind = kind.with_cpu().with_memory().with_disk_usage();
                 }
                 s.refresh_processes_specifics(ProcessesToUpdate::All, true, kind.with_exe(UpdateKind::Never));
+                if self.persist && !(eco_apps.is_empty() && self.eco_apps.is_empty()) {
+                    let list = s.processes().values().map(|p| (p.pid().as_u32(), p.start_time(), p.name().to_string_lossy().into())).collect::<Vec<_>>();
+                    if let Err(e) = self.eco_apps.sync(&eco_apps, &list, energy::efficiency) {
+                        self.e.lock().note = Some((e, true));
+                    }
+                }
             }
         }
         if let Some(n) = &mut self.nets {
@@ -472,13 +501,8 @@ impl Worker {
 
         let (id, reason) = self.choose_preset(&cfg);
         let Some(preset) = cfg.preset(&id) else { return };
-        if self.persist && preset.power_plan != self.plan {
-            if let Some(p) = &preset.power_plan
-                && let Err(e) = sys::set_plan(p)
-            {
-                self.note(format!("План питания: {e}"), true);
-            }
-            self.plan = preset.power_plan.clone();
+        if let Some(p) = &mut self.power {
+            p.want(energy::Want { plan: preset.power_plan.clone(), eco: preset.eco.unwrap_or(cfg.eco).eco(cfg.eco_custom) });
         }
 
         let (frame, inputs) = {
@@ -573,6 +597,10 @@ impl Worker {
         let sample = Sample { cpu: inputs.cpu, gpu: inputs.gpu, fans: spinning.iter().sum::<f32>() / spinning.len().max(1) as f32,
             watts: inputs.cpu_w.zip(inputs.gpu_w).map(|(a, b)| a + b).or(inputs.cpu_w).or(inputs.gpu_w),
         };
+        let today = usage::day_of(&sys::stamp()).unwrap_or(0);
+        if !stale && let Some(w) = sample.watts {
+            self.usage.add(today, w, dt);
+        }
         if let Some(f) = &mut self.log {
             use std::io::Write;
             let t = |v: Option<f32>| v.map(|v| format!("{v:.1}").replace('.', ",")).unwrap_or_default();
@@ -590,6 +618,8 @@ impl Worker {
         }
         live.sampled = Instant::now();
         live.seq += 1;
+        live.usage = Arc::new(self.usage.clone());
+        live.today = today;
         live.calibration = self.calib.as_ref().map(|c| Calibration { fan: c.fan.clone(), progress: c.step as f32 / CALIB_STEPS.len() as f32 });
         live.history.push_back(sample);
         while live.history.len() > HISTORY {
@@ -646,6 +676,12 @@ impl Worker {
             if serde_json::to_vec(&self.memory).is_ok_and(|b| std::fs::write(path, b).is_ok()) {
                 self.memory_saved = self.memory.clone();
             }
+        }
+    }
+
+    fn save_usage(&self) {
+        if self.persist {
+            let _ = self.usage.save();
         }
     }
 

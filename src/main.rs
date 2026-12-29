@@ -10,6 +10,7 @@ mod sys;
 #[cfg(windows)]
 mod tray;
 mod ui;
+mod usage;
 
 use config::Config;
 use eframe::egui;
@@ -49,7 +50,7 @@ pub fn icon() -> (Vec<u8>, u32) {
 
 fn page(name: &str) -> Option<ui::Page> {
     use ui::Page::*;
-    [Cooling, Sensors, Processes, Startup, Services, Programs, Disks, Network, Windows, Rules, Settings]
+    [Cooling, Sensors, Energy, Processes, Startup, Services, Programs, Disks, Network, Windows, Rules, Settings]
         .into_iter()
         .find(|p| format!("{p:?}").eq_ignore_ascii_case(name))
 }

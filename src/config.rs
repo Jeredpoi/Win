@@ -1,4 +1,5 @@
 use crate::hw::Control;
+use crate::sys::energy::{Eco, EcoMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,6 +56,9 @@ pub struct Preset {
     /// GUID плана питания Windows, который включается вместе с пресетом.
     #[serde(default)]
     pub power_plan: Option<String>,
+    /// Режим экономии вместе с пресетом. `None` значит «как выбрано на странице «Энергия»».
+    #[serde(default)]
+    pub eco: Option<EcoMode>,
 }
 
 impl Preset {
@@ -70,6 +74,7 @@ impl Preset {
             smart: Smart { target, min, max, response },
             fans: HashMap::new(),
             power_plan: None,
+            eco: None,
         };
         vec![
             p("quiet", "Тихий", Mode::Smart, 74.0, 20.0, 55.0, 0.2),
@@ -223,6 +228,12 @@ pub struct Config {
     pub fans: HashMap<String, Fan>,
     pub app_rules: Vec<AppRule>,
     pub night: Night,
+    pub eco: EcoMode,
+    pub eco_custom: Eco,
+    /// Программы, которые всегда работают в режиме эффективности.
+    pub eco_apps: Vec<String>,
+    /// Рублей за кВт ч.
+    pub tariff: f32,
 }
 
 impl Default for Config {
@@ -238,6 +249,10 @@ impl Default for Config {
             fans: HashMap::new(),
             app_rules: vec![],
             night: Night::default(),
+            eco: EcoMode::Off,
+            eco_custom: Eco::default(),
+            eco_apps: vec![],
+            tariff: 6.0,
         }
     }
 }
@@ -287,6 +302,8 @@ impl Config {
         if let Some(l) = &mut self.limits {
             *l = Limits { cpu: l.cpu.clamp(70.0, 100.0), gpu: l.gpu.clamp(70.0, 95.0) };
         }
+        self.eco_custom = self.eco_custom.repaired();
+        self.tariff = self.tariff.clamp(0.0, 1000.0);
         if self.preset(&self.active).is_none() {
             self.active = "bios".into();
         }
@@ -389,5 +406,8 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"animate":false}"#).unwrap();
         assert!(!c.animate);
         assert_eq!(c.presets.len(), 5);
+        assert_eq!((c.eco, c.eco_custom, c.tariff), (EcoMode::Off, Eco::LIGHT, 6.0));
+        let p: Preset = serde_json::from_str(r#"{"id":"a","name":"a","default_mode":"Bios","smart":{"target":60,"min":20,"max":90,"response":0.5}}"#).unwrap();
+        assert_eq!(p.eco, None);
     }
 }
