@@ -226,7 +226,7 @@ static class Program
         // Исходное состояние платы потеряно вместе с прошлым помощником: держим безопасную скорость.
         var done = lost && OnBoard(s)
             ? Write(s, () => s.Control.SetSoftware(s.Control.SoftwareValue == SafePercent ? SafePercent - 0.01f : SafePercent))
-            : Write(s, () => { Nuvoton.FixRestore(s); s.Control.SetDefault(); });
+            : Write(s, () => { Nuvoton.SoftRestore(s); Nuvoton.FixRestore(s); s.Control.SetDefault(); });
         if (!done)
         {
             // Шина занята: вентилятор остаётся за нами, на следующем круге попробуем ещё раз.
@@ -371,6 +371,28 @@ static class Held
 /// В следующей версии это исправлено, до её выхода подсказываем библиотеке, какой бит снять.
 static class Nuvoton
 {
+    const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+    /// Вместе с режимом BIOS библиотека пишет в плату проценты, которые стояли там до нас, часто это 100.
+    /// Плата начинает с них и спускается ступенями: вентиляторы на пару секунд взвывают.
+    /// Подставляем нынешнюю скорость, и плата плавно идёт к своей.
+    public static void SoftRestore(ISensor s)
+    {
+        try
+        {
+            var chip = s.Hardware.GetType().GetField("_superIO", Hidden)?.GetValue(s.Hardware);
+            if (chip == null || chip.GetType().Name != "Nct677X") return;
+            if (!(chip.GetType().GetField("_initialFanControlMode", Hidden)?.GetValue(chip) is byte[] mode) || s.Index >= mode.Length) return;
+            if (!(chip.GetType().GetField("_initialFanPwmCommand", Hidden)?.GetValue(chip) is byte[] pwm) || s.Index >= pwm.Length) return;
+            var name = chip.GetType().GetProperty("Chip", Hidden)?.GetValue(chip)?.ToString() ?? "";
+            // В BIOS стояла постоянная скорость: тогда прежние проценты и есть настройка, их не трогаем.
+            var fixedSpeed = name.StartsWith("NCT668") ? mode[s.Index] != 0 : (mode[s.Index] & 0xF0) == 0;
+            if (fixedSpeed) return;
+            pwm[s.Index] = (byte)Math.Round(Math.Max(30, Math.Min(100, s.Control.SoftwareValue)) * 2.55f);
+        }
+        catch (Exception e) { Console.Error.WriteLine(e.Message); }
+    }
+
     public static void FixRestore(ISensor s)
     {
         try

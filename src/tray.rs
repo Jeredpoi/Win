@@ -23,6 +23,11 @@ pub static SHOW: AtomicIsize = AtomicIsize::new(0);
 pub static HIDDEN: AtomicBool = AtomicBool::new(false);
 /// Выходим: новой копии уже нечего просить у старой, пусть дождётся конца и работает сама.
 static LEAVING: AtomicBool = AtomicBool::new(false);
+/// Путь к программе. Запоминаем при запуске: после замены файлов Windows назовёт уже переименованный.
+pub fn exe() -> Option<&'static std::path::PathBuf> {
+    static EXE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().ok()).as_ref()
+}
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
 struct State {
@@ -39,6 +44,9 @@ thread_local! {
 
 pub fn hide_window() {
     unsafe { ShowWindow(HWND_.load(Relaxed) as _, SW_HIDE) };
+}
+pub fn hidden() -> bool {
+    unsafe { IsWindowVisible(HWND_.load(Relaxed) as _) == 0 }
 }
 /// Спрятанное и целиком закрытое окно не рисуем: незачем греть процессор.
 pub fn visible() -> bool {
@@ -109,6 +117,11 @@ pub fn leave() {
 
 /// Вернуть всё, что меняли, и выйти.
 fn quit() -> ! {
+    finish(|| {})
+}
+
+/// Закончить всё и напоследок сделать `last`.
+fn finish(last: impl FnOnce()) -> ! {
     leave();
     if let Some(e) = ENGINE.get() {
         e.stop();
@@ -122,6 +135,7 @@ fn quit() -> ! {
             std::mem::forget(s.take());
         }
     });
+    last();
     std::process::exit(0);
 }
 
@@ -252,6 +266,17 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
         hide_window();
     }
     refresh();
+    if crate::update::time_to_go() {
+        let tray = hidden();
+        finish(|| {
+            // Вентиляторы уже у BIOS, помощник датчиков закрыт: самое время менять файлы.
+            crate::update::install();
+            // Поток, который ждёт просьбы показать окно, сам закрывает своё событие.
+            std::thread::sleep(Duration::from_millis(700));
+            SHOW.store(0, Relaxed);
+            crate::restart(tray);
+        });
+    }
 }
 
 pub struct Tray;

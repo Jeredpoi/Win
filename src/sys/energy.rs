@@ -22,8 +22,8 @@ pub struct Eco {
 }
 
 impl Eco {
-    pub const LIGHT: Eco = Eco { cpu_max: 100, boost: false, epp: 60, pcie: true, gpu: 85 };
-    pub const STRONG: Eco = Eco { cpu_max: 70, boost: false, epp: 90, pcie: true, gpu: 70 };
+    pub const LIGHT: Eco = Eco { cpu_max: 100, boost: false, epp: 60, pcie: true, gpu: 100 };
+    pub const STRONG: Eco = Eco { cpu_max: 70, boost: false, epp: 90, pcie: true, gpu: 100 };
 
     pub fn repaired(self) -> Self {
         Self { cpu_max: self.cpu_max.clamp(30, 100), epp: self.epp.min(100), gpu: self.gpu.clamp(40, 100), ..self }
@@ -865,6 +865,19 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
 
+    /// Своя экономия, где человек сам ограничил и карту.
+    const LIGHT: Eco = Eco { gpu: 85, ..Eco::LIGHT };
+    const STRONG: Eco = Eco { gpu: 70, ..Eco::STRONG };
+
+    #[test]
+    fn ready_modes_leave_the_card_alone() {
+        let mut f = fake();
+        for e in [Eco::LIGHT, Eco::STRONG] {
+            stay(&mut f, Some(&e)).unwrap();
+            assert_eq!((f.gpus[0].limit, f.file.gpus.len()), (210.5, 0));
+        }
+    }
+
     #[derive(Clone, Default)]
     struct Fake {
         now: String,
@@ -975,25 +988,25 @@ mod tests {
     #[test]
     fn gpu_limit_stays_inside_card_range() {
         let g = Gpu { id: "GPU-1".into(), name: String::new(), limit: 220.0, default: 220.0, min: 180.5, max: 245.0 };
-        assert_eq!(Eco::LIGHT.gpu_watts(&g, 220.0), 187.0);
-        assert_eq!(Eco::STRONG.gpu_watts(&g, 220.0), 181.0);
+        assert_eq!(LIGHT.gpu_watts(&g, 220.0), 187.0);
+        assert_eq!(STRONG.gpu_watts(&g, 220.0), 181.0);
         // Человек уже ограничил карту сильнее нас: не повышаем.
-        assert_eq!(Eco::LIGHT.gpu_watts(&g, 182.0), 182.0);
-        assert_eq!(Eco { gpu: 100, ..Eco::LIGHT }.gpu_watts(&g, 210.5), 210.5);
+        assert_eq!(LIGHT.gpu_watts(&g, 182.0), 182.0);
+        assert_eq!(Eco { gpu: 100, ..LIGHT }.gpu_watts(&g, 210.5), 210.5);
     }
 
     #[test]
     fn off_brings_back_exact_originals() {
         let mut f = fake();
         let clean = f.clone();
-        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
+        stay(&mut f, Some(&LIGHT)).unwrap();
         assert_eq!(f.plans["a"][&Knob::Boost], 0);
         assert_eq!(f.gpus[0].limit, 187.0);
         let kept = f.file.clone();
-        stay(&mut f, Some(&Eco::STRONG)).unwrap();
+        stay(&mut f, Some(&STRONG)).unwrap();
         assert_eq!(f.file, kept, "оригиналы не перезаписываются");
         assert_eq!(f.plans["a"][&Knob::CpuMax], 70);
-        stay(&mut f, Some(&Eco { boost: true, pcie: false, gpu: 100, ..Eco::LIGHT })).unwrap();
+        stay(&mut f, Some(&Eco { boost: true, pcie: false, gpu: 100, ..LIGHT })).unwrap();
         assert_eq!((f.plans["a"][&Knob::Boost], f.plans["a"][&Knob::Pcie], f.gpus[0].limit), (2, 1, 210.5));
         stay(&mut f, None).unwrap();
         assert_eq!((&f.plans, &f.gpus), (&clean.plans, &clean.gpus));
@@ -1034,18 +1047,18 @@ mod tests {
     fn locked_setting_and_deleted_plan_are_not_fatal() {
         let mut f = fake();
         f.locked = Some(Knob::Boost);
-        assert!(stay(&mut f, Some(&Eco::LIGHT)).is_err());
+        assert!(stay(&mut f, Some(&LIGHT)).is_err());
         assert_eq!((f.plans["a"][&Knob::Epp], f.gpus[0].limit), (60, 187.0));
         stay(&mut f, None).unwrap();
         assert!(f.file.is_empty());
         to(&mut f, "b", None).unwrap();
         f.locked = None;
-        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
+        stay(&mut f, Some(&LIGHT)).unwrap();
         f.plans.remove("b");
         f.now = "a".into();
         stay(&mut f, None).unwrap();
         assert!(f.file.is_empty());
-        assert!(to(&mut f, "нет", Some(&Eco::LIGHT)).is_err());
+        assert!(to(&mut f, "нет", Some(&LIGHT)).is_err());
         assert_eq!(f.plans["a"][&Knob::Boost], 0, "экономия работает и без нового плана");
     }
 
@@ -1120,7 +1133,7 @@ mod tests {
     #[test]
     fn silent_driver_does_not_lose_the_card_limit() {
         let mut f = fake();
-        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
+        stay(&mut f, Some(&LIGHT)).unwrap();
         let card = std::mem::take(&mut f.gpus);
         stay(&mut f, None).unwrap();
         assert_eq!(f.file.gpus["GPU-1"], 210.5);

@@ -872,6 +872,7 @@ impl App {
                 slide(ui, "Видеокарта: полный ход с", &mut l.gpu, 70.0..=95.0, "°");
             });
         }
+        self.updates(ui);
         section(ui, "Если что-то не так");
         setting(ui, "Датчики", "Заново найти вентиляторы и датчики", |ui| {
             if ui.button("Найти заново").clicked() {
@@ -886,6 +887,48 @@ impl App {
         });
         ui.add_space(10.0);
         hint(ui, format!("Тяга {}. Датчики: LibreHardwareMonitor (MPL-2.0), драйвер: PawnIO.", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+impl App {
+    fn updates(&mut self, ui: &mut Ui) {
+        use crate::update::{self, Phase};
+        section(ui, "Обновления");
+        let phase = update::phase();
+        let (text, bad) = match &phase {
+            Phase::Idle => (String::new(), false),
+            Phase::Checking => ("Проверяю".into(), false),
+            Phase::Latest => ("Это последняя версия".into(), false),
+            Phase::Loading(v) => (format!("Скачиваю {v}"), false),
+            Phase::Ready(v) if self.cfg.auto_update => (format!("{v} скачана. Поставится сама, когда окно спрятано и ПК пять минут без дела"), false),
+            Phase::Ready(v) => (format!("{v} скачана и ждёт перезапуска"), false),
+            Phase::Found(v) => (format!("{v} уже ставилась и не заработала, осталась прежняя"), true),
+            Phase::Failed(e) => (format!("Не вышло: {e}"), true),
+        };
+        let name = format!("Версия {}", update::VERSION);
+        setting_state(ui, &name, "На время перезапуска вентиляторами несколько секунд управляет BIOS", Some((&text, bad)), |ui| {
+            if matches!(phase, Phase::Ready(_)) {
+                if ui.add_enabled(self.live.calibration.is_none(), Button::new("Перезапустить и обновить")).clicked() {
+                    self.say("Ставлю обновление", false);
+                    update::go();
+                }
+                return;
+            }
+            let free = !matches!(phase, Phase::Checking | Phase::Loading(_));
+            let word = if matches!(phase, Phase::Found(_)) { "Попробовать ещё раз" } else { "Проверить" };
+            if ui.add_enabled(free, Button::new(word)).clicked() {
+                if self.demo { self.say("В демо-режиме обновлений нет", false) } else { update::ask() }
+            }
+        });
+        if !matches!(phase, Phase::Idle | Phase::Latest) {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        setting(ui, "Обновлять самой", "Дважды в день спрашивает GitHub о новой версии. О вас и ПК ничего не отправляет", |ui| {
+            toggle(ui, &mut self.cfg.auto_update, "Обновлять самой");
+            if ui.button("Что нового").clicked() {
+                sys::open(update::PAGE);
+            }
+        });
     }
 }
 

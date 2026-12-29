@@ -146,3 +146,12 @@ pub fn minute_of_day() -> u16 {
 pub fn stamp() -> String {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().to_string()
 }
+pub fn fetch(_: &str) -> Res<Vec<u8>> {
+    Err(DEMO.into())
+}
+pub fn download(_: &str, _: &std::path::Path) -> Res<()> {
+    Err(DEMO.into())
+}
+pub fn unzip(_: &std::path::Path, _: &std::path::Path) -> Res<()> {
+    Err(DEMO.into())
+}

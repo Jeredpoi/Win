@@ -282,6 +282,8 @@ pub struct Config {
     pub eco_auto: bool,
     /// Программы, которые всегда работают в режиме эффективности.
     pub eco_apps: Vec<String>,
+    /// Обновлять «Тягу» самой.
+    pub auto_update: bool,
     /// Рублей за кВт·ч.
     pub tariff: f32,
     /// Замеры по ваттметру в розетке.
@@ -310,6 +312,7 @@ impl Default for Config {
             eco_custom: Eco::default(),
             eco_auto: true,
             eco_apps: vec![],
+            auto_update: true,
             tariff: 6.0,
             outlet: vec![],
         }

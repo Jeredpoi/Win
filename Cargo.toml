@@ -1,6 +1,6 @@
 [package]
 name = "tyaga"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Управление вентиляторами и системой для Windows"
 license = "MIT"
@@ -9,6 +9,7 @@ license = "MIT"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.3"
 sysinfo = "0.40.5"
 
 [target.'cfg(windows)'.dependencies]

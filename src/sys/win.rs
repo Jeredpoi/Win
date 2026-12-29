@@ -770,7 +770,31 @@ pub fn install_driver() -> Res<()> {
     ))
 }
 
-/// Открывает ссылку или папку через Проводник, то есть без прав администратора.
+/// Скачивает по HTTPS тем curl, что идёт с Windows. О себе ничего не сообщаем.
+fn curl() -> Command {
+    let mut c = system("curl.exe");
+    c.args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--connect-timeout", "15", "-A", "tyaga"]);
+    c
+}
+fn answer(c: &mut Command) -> Res<Vec<u8>> {
+    let o = c.output().map_err(|e| format!("curl не запустился: {e}"))?;
+    match o.status.code() {
+        Some(0) => Ok(o.stdout),
+        Some(22) => Err("на GitHub пока нет выпусков или он отказал".into()),
+        Some(5 | 6 | 7 | 28) => Err("нет связи с GitHub".into()),
+        code => Err(format!("не скачалось, код curl {}", code.unwrap_or(-1))),
+    }
+}
+pub fn fetch(url: &str) -> Res<Vec<u8>> {
+    answer(curl().args(["--max-time", "30", "--max-filesize", "2000000", url]))
+}
+pub fn download(url: &str, to: &std::path::Path) -> Res<()> {
+    answer(curl().args(["--max-time", "900", "--max-filesize", "200000000", "-o"]).arg(to).arg(url)).map(drop)
+}
+pub fn unzip(zip: &std::path::Path, to: &std::path::Path) -> Res<()> {
+    run(system("tar.exe").arg("-xf").arg(zip).arg("-C").arg(to)).map_err(|e| format!("архив не распаковался: {e}"))
+}
+
 /// Системная утилита или оснастка по имени файла из System32.
 pub fn tool(name: &str) {
     let mut c = if name.ends_with(".msc") { system("mmc.exe") } else { system(name) };
@@ -780,6 +804,7 @@ pub fn tool(name: &str) {
     let _ = c.spawn();
 }
 
+/// Открывает ссылку или папку через Проводник, то есть без прав администратора.
 pub fn open(target: &str) {
     let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or(r"C:\Windows".into());
     let _ = Command::new(root.join("explorer.exe")).arg(target).spawn();

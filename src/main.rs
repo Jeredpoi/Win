@@ -17,6 +17,8 @@ mod sys;
 mod tray;
 mod trial;
 mod ui;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update;
 mod usage;
 mod wall;
 
@@ -141,6 +143,29 @@ fn watch_start(engine: engine::Engine) {
     }
 }
 
+/// Открывает программу заново. Нынешняя сразу после этого должна закончиться.
+#[cfg(windows)]
+pub fn restart(tray: bool) {
+    // Новая копия не должна принять нас за живую.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(tray::SHOW.swap(0, std::sync::atomic::Ordering::Relaxed) as _) };
+    if let Some(exe) = tray::exe() {
+        let _ = std::process::Command::new(exe).args(tray.then_some("--tray")).spawn();
+    }
+}
+
+/// Следит за обновлениями. Сами перезапускаемся, только если окно спрятано и ПК без дела.
+#[cfg(windows)]
+fn watch_updates(e: engine::Engine) {
+    let calm = || {
+        let g = e.lock();
+        let l = &g.live;
+        tray::hidden() && !l.busy && !l.critical && l.calibration.is_none() && l.trial.is_none()
+    };
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    update::started();
+    update::watch(|| e.lock().cfg.auto_update, calm);
+}
+
 /// Окно не открылось. При входе в Windows видеодрайвер бывает ещё не готов, поэтому пробуем ещё несколько раз.
 #[cfg(windows)]
 fn no_window(e: &eframe::Error, tray: bool, attempt: u32) {
@@ -170,6 +195,12 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    #[cfg(windows)]
+    if !demo && update::starting() {
+        restart(tray);
+        return Ok(());
+    }
+
     let mut cfg = if demo { Config { active: "balance".into(), ..Config::default() } } else { Config::load() };
     if let Some(t) = value("--theme") {
         cfg.theme = if t == "light" { config::Theme::Light } else { config::Theme::Dark };
@@ -189,6 +220,9 @@ fn main() -> eframe::Result {
     {
         tray::HIDDEN.store(tray, std::sync::atomic::Ordering::Relaxed);
         if !demo {
+            tray::exe();
+            let e = engine.clone();
+            std::thread::spawn(move || watch_updates(e));
             let e = engine.clone();
             std::thread::spawn(move || {
                 if let Some(say) = sys::heal() {
