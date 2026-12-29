@@ -90,6 +90,8 @@ pub struct Live {
     /// Сколько замеров было всего.
     pub seq: u64,
     pub calibration: Option<Calibration>,
+    /// Проверка всех подряд: какой сейчас по счёту и сколько всего.
+    pub calib_queue: Option<(usize, usize)>,
     /// Кого сейчас раскручиваем, чтобы человек узнал его на слух.
     pub spinning: Option<String>,
     pub logging: bool,
@@ -102,6 +104,7 @@ pub struct Live {
 pub enum Cmd {
     Kill { pid: u32, started: u64 },
     Calibrate(String),
+    CalibrateAll,
     CancelCalibration,
     /// На несколько секунд дать полный ход.
     Spin(String),
@@ -159,6 +162,7 @@ impl Engine {
             sampled: Instant::now(),
             seq: 0,
             calibration: None,
+            calib_queue: None,
             spinning: None,
             logging: false,
             uptime: 0,
@@ -208,6 +212,8 @@ struct Worker {
     since_step: f32,
     spin: Option<(String, Instant)>,
     calib: Option<Calib>,
+    queue: std::collections::VecDeque<String>,
+    queue_len: usize,
     last_frame: Option<Instant>,
     saved: Config,
     /// Питание меняет отдельный поток. В демо его нет.
@@ -246,6 +252,8 @@ impl Worker {
             since_step: 0.0,
             spin: None,
             calib: None,
+            queue: Default::default(),
+            queue_len: 0,
             last_frame: None,
             saved,
             power,
@@ -326,7 +334,16 @@ impl Worker {
                 }
                 self.calib = Some(Calib { fan, step: 0, since: Instant::now(), last: -1.0, rpm: vec![] });
             }
-            Cmd::CancelCalibration => self.calib = None,
+            Cmd::CalibrateAll => {
+                let mut v: Vec<String> = self.e.lock().cfg.fans.iter().filter(|(_, f)| f.seen && !matches!(f.place, Place::Pump | Place::Gpu)).map(|(id, _)| id.clone()).collect();
+                v.sort();
+                self.queue_len = v.len();
+                self.queue = v.into();
+            }
+            Cmd::CancelCalibration => {
+                self.queue.clear();
+                self.calib = None;
+            }
             Cmd::Spin(fan) => self.spin = Some((fan, Instant::now() + Duration::from_secs(7))),
             Cmd::RestartSensors => {
                 self.sent.clear();
@@ -518,6 +535,11 @@ impl Worker {
             (g.live.frame.clone(), g.live.inputs)
         };
         let limits = cfg.limits.unwrap_or_else(|| Limits::for_cpu(&self.e.lock().live.info.cpu));
+        if self.calib.is_none()
+            && let Some(id) = self.queue.pop_front()
+        {
+            self.command(Cmd::Calibrate(id));
+        }
         let calib = self.calibrate(&frame, &inputs, limits, stale);
         let bios_lost = self.hw.bios_lost();
         let dt = (self.since_step + dt).min(3.0);
@@ -633,6 +655,7 @@ impl Worker {
         live.usage = Arc::new(self.usage.clone());
         live.today = today;
         live.spinning = self.spin.as_ref().map(|s| s.0.clone());
+        live.calib_queue = self.calib.as_ref().filter(|_| self.queue_len > 0).map(|_| (self.queue_len - self.queue.len(), self.queue_len));
         live.calibration = self.calib.as_ref().map(|c| Calibration { fan: c.fan.clone(), progress: c.step as f32 / CALIB_STEPS.len() as f32 });
         live.history.push_back(sample);
         while live.history.len() > HISTORY {
