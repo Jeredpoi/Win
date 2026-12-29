@@ -22,7 +22,7 @@ const DAYS: i64 = 14;
 /// Запятая вместо точки и неразрывный пробел перед единицей.
 fn kwh(wh: f64) -> String {
     let k = wh / 1000.0;
-    format!("{}\u{a0}кВт\u{a0}ч", if k < 10.0 { format!("{k:.2}") } else { format!("{k:.1}") }.replace('.', ","))
+    format!("{}\u{a0}кВт·ч", if k < 10.0 { format!("{k:.2}") } else { format!("{k:.1}") }.replace('.', ","))
 }
 fn rub(wh: f64, tariff: f32) -> String {
     let r = wh / 1000.0 * tariff as f64;
@@ -141,15 +141,14 @@ impl App {
         ui.add_space(6.0);
         self.energy_now(ui);
         self.energy_mode(ui);
+        self.energy_history(ui);
         self.energy_timers(ui);
         self.energy_apps(ui);
     }
 
     fn energy_now(&mut self, ui: &mut Ui) {
         let p = pal(ui);
-        let (usage, today) = (self.live.usage.clone(), self.live.today);
-        let days: Vec<(i64, Option<Day>)> = (today - DAYS + 1..=today).map(|d| (d, usage.days.get(&d).copied())).collect();
-        let now = days.last().and_then(|d| d.1).unwrap_or_default();
+        let now = self.live.usage.days.get(&self.live.today).copied().unwrap_or_default();
         let watts = self.live.history.back().and_then(|s| s.watts).filter(|_| self.live.link == crate::hw::Link::Ok);
 
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 74.0), Sense::hover());
@@ -157,7 +156,7 @@ impl App {
         let mut x = rect.left();
         let fig = [
             (watts.map_or("–".into(), |w| format!("{w:.0}")), "Вт", "процессор и видеокарта сейчас", 62.0),
-            (format!("{:.2}", now.wh / 1000.0).replace('.', ","), "кВт\u{a0}ч", "сегодня", 40.0),
+            (format!("{:.2}", now.wh / 1000.0).replace('.', ","), "кВт·ч", "сегодня", 40.0),
             (rub(now.wh, self.cfg.tariff).trim_end_matches("\u{a0}руб.").into(), "руб.", "за сегодня", 40.0),
         ];
         for (v, unit, what, size) in fig {
@@ -174,7 +173,12 @@ impl App {
         let split = if watts.is_none() { "Датчики мощности молчат.".into() } else { format!("{}.", parts.join(", ")) };
         hint(ui, format!("{split} Это показания датчиков самих чипов. Монитор, диски, вентиляторы и потери блока питания сюда не входят, поэтому розетка отдаёт больше."));
 
-        section(ui, "Последние 14 дней, кВт\u{a0}ч");
+    }
+
+    fn energy_history(&mut self, ui: &mut Ui) {
+        let (usage, today) = (self.live.usage.clone(), self.live.today);
+        let days: Vec<(i64, Option<Day>)> = (today - DAYS + 1..=today).map(|d| (d, usage.days.get(&d).copied())).collect();
+        section(ui, "Последние 14 дней, кВт·ч");
         if days.iter().all(|d| d.1.is_none()) {
             hint(ui, "Здесь появится расход по дням, как только датчики покажут мощность.");
         } else {
@@ -182,7 +186,7 @@ impl App {
             let sum: f64 = days.iter().filter_map(|d| d.1).map(|d| d.wh).sum();
             hint(ui, format!("Всего {} на {} Считается, пока «Тяга» запущена.", kwh(sum), rub(sum, self.cfg.tariff)));
         }
-        setting(ui, "Цена электричества", "Рублей за кВт\u{a0}ч, посмотрите в квитанции", |ui| {
+        setting(ui, "Цена электричества", "Рублей за кВт·ч, посмотрите в квитанции", |ui| {
             let d = DragValue::new(&mut self.cfg.tariff)
                 .range(0.0..=1000.0)
                 .speed(0.05)
@@ -333,7 +337,7 @@ mod tests {
 
     #[test]
     fn numbers_read_well() {
-        assert_eq!(kwh(1840.0), "1,84\u{a0}кВт\u{a0}ч");
+        assert_eq!(kwh(1840.0), "1,84\u{a0}кВт·ч");
         assert_eq!(rub(1840.0, 6.0), "11,0\u{a0}руб.");
         assert_eq!((nice(1.3), nice(0.05), nice(7.0)), (2.0, 0.06, 8.0));
         assert_eq!((after(0), after(600), after(3600), after(5400)), ("Никогда".into(), "Через 10 мин".into(), "Через 1 ч".into(), "Через 1 ч 30 мин".into()));

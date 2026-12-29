@@ -232,7 +232,7 @@ pub struct Config {
     pub eco_custom: Eco,
     /// Программы, которые всегда работают в режиме эффективности.
     pub eco_apps: Vec<String>,
-    /// Рублей за кВт ч.
+    /// Рублей за кВт·ч.
     pub tariff: f32,
 }
 
