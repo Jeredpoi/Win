@@ -32,7 +32,8 @@ pub struct State {
     entries: Job<Vec<Entry>>,
     scan_stop: Arc<AtomicBool>,
     tweaks: Job<Vec<bool>>,
-    rates: Job<(u32, Vec<u32>)>,
+    pub(super) rates: Job<(u32, Vec<u32>)>,
+    pub(super) facts: Job<Res<sys::checkup::Facts>>,
     autostart: Job<sys::autostart::Status>,
     /// Новая частота экрана ждёт подтверждения: до какого времени и ответ человека.
     hz: Option<(u32, Instant, Arc<AtomicU8>)>,
@@ -63,6 +64,7 @@ impl Default for State {
             scan_stop: Arc::default(),
             tweaks: Job::default(),
             rates: Job::default(),
+            facts: Job::default(),
             autostart: Job::default(),
             hz: None,
             frozen: None,
@@ -141,6 +143,7 @@ impl App {
             Page::Cooling => {}
             Page::Sensors => self.sensors(ui),
             Page::Energy => self.scroll(ui, Self::energy),
+            Page::Checkup => self.scroll(ui, Self::checkup),
             Page::Processes => self.processes(ui),
             Page::Startup => self.startup(ui),
             Page::Services => self.services(ui),
@@ -743,7 +746,7 @@ impl App {
 
     fn rules(&mut self, ui: &mut Ui) {
         heading(ui, "Правила");
-        hint(ui, "Пресеты переключаются сами. Запущенная программа важнее ночного времени, ночное время важнее ручного выбора.");
+        hint(ui, "Пресеты переключаются сами. Выбранная программа важнее любой игры, игра важнее ночного времени, ночное время важнее ручного выбора.");
         let names: Vec<(String, String)> = self.cfg.presets.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
         let combo = |ui: &mut Ui, salt: &str, v: &mut String| {
             let cur = names.iter().find(|n| n.0 == *v).map_or("Выберите", |n| &n.1);
@@ -792,6 +795,13 @@ impl App {
                     self.cfg.app_rules.push(AppRule { exe, preset: "game".into() });
                     self.pages.new_rule.clear();
                 }
+            }
+        });
+        section(ui, "Во время игры");
+        setting(ui, "Узнавать игры самой", "Игрой считается окно на весь экран, которое занимает видеокарту. Браузеры и плееры не в счёт", |ui| {
+            toggle(ui, &mut self.cfg.game.on, "Узнавать игры самой");
+            if self.cfg.game.on {
+                combo(ui, "game", &mut self.cfg.game.preset);
             }
         });
         section(ui, "Ночью");
@@ -898,6 +908,7 @@ fn setting_state(ui: &mut Ui, name: &str, about: &str, state: Option<(&str, bool
     ui.add_space(4.0);
     let y = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.line.gamma_multiply(0.6)));
+    ui.add_space(12.0);
 }
 
 #[cfg(test)]

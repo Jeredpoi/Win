@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_SETMOUSE, SendMessageTimeoutW, SystemParametersInfoW, WM_SETTINGCHANGE,
+    GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, HWND_BROADCAST, IsIconic, SMTO_ABORTIFHUNG, SPI_SETMOUSE, SendMessageTimeoutW, SystemParametersInfoW, WM_SETTINGCHANGE,
 };
 use windows_sys::core::GUID;
 use winreg::enums::*;
@@ -628,6 +628,60 @@ pub fn set_refresh_rate(hz: u32, keep: bool) -> Res<()> {
     Ok(())
 }
 
+// ---- Осмотр и игры
+
+pub fn checkup() -> Res<checkup::Facts> {
+    let out = system(r"WindowsPowerShell\v1.0\powershell.exe").args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", checkup::SCRIPT]).output();
+    let mut f = checkup::parse(&String::from_utf8_lossy(&out.map_err(|e| e.to_string())?.stdout))?;
+    let gpu = system("nvidia-smi.exe").args(["--query-gpu=pcie.link.width.current,pcie.link.width.max,utilization.gpu", "--format=csv,noheader,nounits"]).output();
+    f.lanes = gpu.ok().and_then(|o| checkup::parse_lanes(&String::from_utf8_lossy(&o.stdout)));
+    Ok(f)
+}
+
+/// Программа, чьё активное окно закрывает весь монитор вместе с панелью задач.
+pub fn front_app() -> crate::game::Front {
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_null() || IsIconic(h) != 0 {
+            return Option::None;
+        }
+        let (mut r, mut at) = (RECT::default(), POINT::default());
+        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetClientRect(h, &mut r) == 0 || ClientToScreen(h, &mut at) == 0 || GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) == 0 {
+            return Option::None;
+        }
+        let s = m.rcMonitor;
+        if at.x > s.left || at.y > s.top || at.x + r.right < s.right || at.y + r.bottom < s.bottom {
+            return Option::None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            return Option::None;
+        }
+        let mut path = [0u16; 1024];
+        let mut n = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, 0, path.as_mut_ptr(), &mut n) != 0;
+        CloseHandle(p);
+        let path = String::from_utf16_lossy(&path[..n as usize]);
+        ok.then(|| (path.rsplit('\\').next().unwrap_or_default().to_string(), pid))
+    }
+}
+
+pub fn alive(pid: u32) -> bool {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            return false;
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(p, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(p);
+        ok
+    }
+}
+
 // ---- Корзина
 
 pub fn recycle_bin_bytes() -> u64 {
@@ -717,6 +771,15 @@ pub fn install_driver() -> Res<()> {
 }
 
 /// Открывает ссылку или папку через Проводник, то есть без прав администратора.
+/// Системная утилита или оснастка по имени файла из System32.
+pub fn tool(name: &str) {
+    let mut c = if name.ends_with(".msc") { system("mmc.exe") } else { system(name) };
+    if name.ends_with(".msc") {
+        c.arg(name);
+    }
+    let _ = c.spawn();
+}
+
 pub fn open(target: &str) {
     let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or(r"C:\Windows".into());
     let _ = Command::new(root.join("explorer.exe")).arg(target).spawn();

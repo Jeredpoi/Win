@@ -318,6 +318,9 @@ struct Worker {
     /// Сколько показаний подряд каналы карты идут с разной скоростью.
     uneven: u32,
     chooser: Chooser,
+    games: crate::game::Watch,
+    /// Игра, которую узнали сами.
+    playing: Option<String>,
     lap_sent: Option<Wish>,
     beat: Beat,
     health: Health,
@@ -371,6 +374,8 @@ impl Worker {
             trial: None,
             uneven: 0,
             chooser: Chooser::default(),
+            games: Default::default(),
+            playing: None,
             lap_sent: None,
             beat: Beat::default(),
             health: if persist { Health::load() } else { Health::demo(today) },
@@ -610,7 +615,7 @@ impl Worker {
         }
     }
 
-    /// Кто сейчас главный: запущенная программа, потом ночь, потом выбор человека.
+    /// Кто сейчас главный: запущенная программа, потом любая игра, потом ночь, потом выбор человека.
     fn choose_preset(&self, cfg: &Config) -> (String, Option<String>) {
         if let Some(s) = &self.sys {
             for r in &cfg.app_rules {
@@ -621,6 +626,11 @@ impl Worker {
                     return (r.preset.clone(), Some(format!("запущен {}", r.exe)));
                 }
             }
+        }
+        if let Some(g) = &self.playing
+            && cfg.preset(&cfg.game.preset).is_some()
+        {
+            return (cfg.game.preset.clone(), Some(format!("идёт игра {g}")));
         }
         let n = &cfg.night;
         if n.on && n.covers(sys::minute_of_day()) && cfg.preset(&n.preset).is_some() {
@@ -676,6 +686,12 @@ impl Worker {
             self.lap_sent = None;
         }
 
+        if cfg.game.on {
+            let load = self.e.lock().live.inputs.gpu_load;
+            self.playing = self.games.step(sys::front_app(), load, sys::alive, dt).map(String::from);
+        } else {
+            self.playing = None;
+        }
         let (id, reason) = self.choose_preset(&cfg);
         let Some(preset) = cfg.preset(&id) else { return };
         let (frame, inputs, core) = {

@@ -1,5 +1,6 @@
 mod case;
 mod charts;
+mod checkup;
 mod cooling;
 mod energy;
 mod lap;
@@ -22,6 +23,7 @@ pub enum Page {
     Cooling,
     Sensors,
     Energy,
+    Checkup,
     Processes,
     Startup,
     Services,
@@ -35,7 +37,7 @@ pub enum Page {
 
 /// Группы в меню: железо, программы, система, сама «Тяга».
 const NAV: [&[(Page, &str)]; 4] = [
-    &[(Page::Cooling, "Охлаждение"), (Page::Sensors, "Датчики"), (Page::Energy, "Энергия")],
+    &[(Page::Cooling, "Охлаждение"), (Page::Sensors, "Датчики"), (Page::Energy, "Энергия"), (Page::Checkup, "Осмотр")],
     &[
         (Page::Processes, "Процессы"),
         (Page::Startup, "Автозапуск"),

@@ -7,6 +7,7 @@ mod config;
 mod control;
 mod engine;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod game;
 mod health;
 mod laptop;
 mod hw;
@@ -57,7 +58,7 @@ pub fn icon() -> (Vec<u8>, u32) {
 
 fn page(name: &str) -> Option<ui::Page> {
     use ui::Page::*;
-    [Cooling, Sensors, Energy, Processes, Startup, Services, Programs, Disks, Network, Windows, Rules, Settings]
+    [Cooling, Sensors, Energy, Checkup, Processes, Startup, Services, Programs, Disks, Network, Windows, Rules, Settings]
         .into_iter()
         .find(|p| format!("{p:?}").eq_ignore_ascii_case(name))
 }

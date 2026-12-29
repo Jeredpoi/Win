@@ -215,6 +215,20 @@ pub struct Night {
     pub preset: String,
 }
 
+/// Пресет для любой игры, которую «Тяга» узнала сама.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameRule {
+    pub on: bool,
+    pub preset: String,
+}
+
+impl Default for GameRule {
+    fn default() -> Self {
+        Self { on: false, preset: "game".into() }
+    }
+}
+
 impl Default for Night {
     fn default() -> Self {
         Self { on: false, from: 23 * 60, to: 8 * 60, preset: "quiet".into() }
@@ -253,6 +267,7 @@ pub struct Config {
     pub fans: HashMap<String, Fan>,
     pub app_rules: Vec<AppRule>,
     pub night: Night,
+    pub game: GameRule,
     /// Человек ответил, что кулера процессора среди вентиляторов нет.
     pub no_cpu_fan: bool,
     /// Передние вентиляторы, которые питаются мимо платы: только рисуем.
@@ -286,6 +301,7 @@ impl Default for Config {
             presets: Preset::builtin(),
             fans: HashMap::new(),
             app_rules: vec![],
+            game: GameRule::default(),
             night: Night::default(),
             no_cpu_fan: false,
             front: None,

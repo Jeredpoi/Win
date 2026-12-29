@@ -1,5 +1,6 @@
 //! Всё системное, кроме железа. `win` работает с Windows, `stub` даёт примеры для --demo на других ОС.
 pub mod autostart;
+pub mod checkup;
 pub mod clean;
 pub mod energy;
 pub mod dns;

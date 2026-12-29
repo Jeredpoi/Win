@@ -230,7 +230,8 @@ pub fn setting(ui: &mut Ui, name: &str, note: &str, control: impl FnOnce(&mut Ui
     if let Some(a) = about {
         ui.painter().galley(next, a, p.muted);
     }
-    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)), control);
+    // Место уже занято целой строкой: управление его не двигает, даже если его нет.
+    control(&mut ui.new_child(UiBuilder::new().id_salt((name, "control")).max_rect(rect).layout(Layout::right_to_left(Align::Center))));
     ui.add_space(4.0);
     let y = ui.cursor().top();
     ui.painter().hline(rect.x_range(), y, Stroke::new(1.0, p.line.gamma_multiply(0.6)));

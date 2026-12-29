@@ -102,6 +102,16 @@ pub fn set_refresh_rate(_: u32, _: bool) -> Res<()> {
     Ok(())
 }
 
+pub fn checkup() -> Res<checkup::Facts> {
+    Ok(checkup::sample())
+}
+pub fn front_app() -> crate::game::Front {
+    Option::None
+}
+pub fn alive(_: u32) -> bool {
+    false
+}
+
 pub fn recycle_bin_bytes() -> u64 {
     1_840_000_000
 }
@@ -127,6 +137,7 @@ pub fn install_driver() -> Res<()> {
     Err(DEMO.into())
 }
 pub fn open(_: &str) {}
+pub fn tool(_: &str) {}
 
 pub fn minute_of_day() -> u16 {
     let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
