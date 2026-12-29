@@ -179,6 +179,9 @@ impl App {
 
         section(ui, "DNS-сервер");
         hint(ui, "DNS ускоряет открытие сайтов и поиск серверов, а пинг в самой игре от него почти не зависит.");
+        if let Some(c) = now.caveat() {
+            ui.label(c);
+        }
         ui.add_space(4.0);
         let result = (measured && !running).then(|| dns::verdict(&rows, cur));
         self.dns_head(ui, &rows, cur, running, result, self.network.now.value.is_some(), &net);

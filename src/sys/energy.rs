@@ -701,6 +701,11 @@ mod real {
         unsafe { DefWindowProcW(h, msg, w, l) }
     }
 
+    /// Сеанс кончается: запускать программы уже поздно.
+    pub fn ending() {
+        ENDING.store(true, Relaxed);
+    }
+
     /// Windows выключается или человек выходит из системы. Окно программы об этом не узнаёт, поэтому держим своё, невидимое.
     pub fn on_session_end(f: impl FnOnce() + Send + 'static) {
         *ON_END.lock().unwrap() = Some(Box::new(f));

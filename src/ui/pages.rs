@@ -5,7 +5,7 @@ use crate::sys::clean::{self, Entry};
 use crate::sys::{Plan, PowerAction, Priority, Program, Service, Start, Startup, TWEAKS};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sort {
@@ -33,7 +33,13 @@ pub struct State {
     scan_stop: Arc<AtomicBool>,
     tweaks: Job<Vec<bool>>,
     rates: Job<(u32, Vec<u32>)>,
-    autostart: Job<bool>,
+    autostart: Job<sys::autostart::Status>,
+    /// Новая частота экрана ждёт подтверждения: до какого времени и ответ человека.
+    hz: Option<(u32, Instant, Arc<AtomicU8>)>,
+    /// Список процессов замирает, пока открыто меню или курсор на кнопках: иначе строка уедет из-под руки.
+    frozen: Option<Arc<Vec<Proc>>>,
+    /// У какого процесса открыто меню приоритета.
+    held: Option<u32>,
     delay: u32,
     new_rule: String,
 }
@@ -58,6 +64,9 @@ impl Default for State {
             tweaks: Job::default(),
             rates: Job::default(),
             autostart: Job::default(),
+            hz: None,
+            frozen: None,
+            held: None,
             delay: 0,
             new_rule: String::new(),
         }
@@ -65,20 +74,25 @@ impl Default for State {
 }
 
 impl State {
-    /// После действия перечитываем то, что оно могло изменить. Старые данные видны, пока грузятся новые.
+    /// После действия перечитываем то, что оно могло изменить.
     pub fn reload(&mut self) {
-        self.plans = Job::default();
-        self.startup = Job::default();
-        self.services = Job::default();
-        self.programs = Job::default();
+        self.reread();
+        // Старые размеры после очистки только запутают.
         self.sizes = Job::default();
-        self.tweaks = Job::default();
-        self.rates = Job::default();
-        self.autostart = Job::default();
+    }
+    /// Старые данные видны, пока грузятся новые.
+    fn reread(&mut self) {
+        self.plans.refresh();
+        self.startup.refresh();
+        self.services.refresh();
+        self.programs.refresh();
+        self.tweaks.refresh();
+        self.rates.refresh();
+        self.autostart.refresh();
     }
     pub fn autostart(&mut self, ctx: &Context) -> Option<bool> {
         load(&mut self.autostart, ctx, sys::autostart);
-        self.autostart.value
+        self.autostart.value.as_ref().map(|s| s.on)
     }
     pub fn plans(&mut self, ctx: &Context) -> Vec<Plan> {
         load(&mut self.plans, ctx, sys::plans);
@@ -91,6 +105,13 @@ pub(super) fn load<T: Send + 'static>(j: &mut Job<T>, ctx: &Context, f: impl FnO
         j.start(ctx, f);
     }
     j.poll();
+}
+
+/// Человек вставляет что угодно: путь, кавычки, имя без .exe. Правило сравнивает имена процессов.
+fn exe_name(s: &str) -> String {
+    let s = s.trim().trim_matches('"');
+    let s = s.rsplit(['\\', '/']).next().unwrap_or_default().trim();
+    if s.is_empty() || s.to_lowercase().ends_with(".exe") { s.into() } else { format!("{s}.exe") }
 }
 
 pub(super) fn cols(rect: Rect, widths: &[f32]) -> Vec<Rect> {
@@ -113,6 +134,8 @@ impl App {
         if self.pages.query_page != Some(self.page) {
             self.pages.query.clear();
             self.pages.query_page = Some(self.page);
+            // Настоящее состояние могли поменять и мимо нас, пока страница была закрыта.
+            self.pages.reread();
         }
         match self.page {
             Page::Cooling => {}
@@ -240,7 +263,8 @@ impl App {
             segmented(ui, "sort", &mut self.pages.sort,
                 &[(Sort::Cpu, "Процессор"), (Sort::Mem, "Память"), (Sort::Disk, "Диск"), (Sort::Name, "Имя")], 15.0);
         });
-        let mut list: Vec<Proc> = self.live.procs.iter().filter(|p| matches(&self.pages.query, &[&p.name, &p.pid.to_string()])).cloned().collect();
+        let procs = self.pages.frozen.take().unwrap_or_else(|| self.live.procs.clone());
+        let mut list: Vec<Proc> = procs.iter().filter(|p| matches(&self.pages.query, &[&p.name, &p.pid.to_string()])).cloned().collect();
         let name = |a: &Proc, b: &Proc| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.pid.cmp(&b.pid));
         match self.pages.sort {
             Sort::Cpu => list.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then_with(|| name(a, b))),
@@ -262,6 +286,8 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut kill = None;
         let mut prio = None;
+        let (mut held, mut over) = (None, false);
+        let was_held = self.pages.held;
         ScrollArea::vertical().auto_shrink(false).show_rows(ui, 34.0, list.len(), |ui, range| {
             for pr in &list[range] {
                 let (r, _) = row(ui, 34.0);
@@ -272,12 +298,14 @@ impl App {
                 cell(ui, c[2], format!("{:.1}%", pr.cpu).replace('.', ","), bold(15.0), hot, Align::Max);
                 cell(ui, c[3], bytes(pr.mem), text(15.0), p.ink, Align::Max);
                 cell(ui, c[4], if pr.disk < 1000 { String::new() } else { format!("{}/с", bytes(pr.disk)) }, text(15.0), p.ink, Align::Max);
-                if !sys::process_is_vital(&pr.name) && ui.rect_contains_pointer(r) {
+                let hover = ui.rect_contains_pointer(r);
+                if !sys::process_is_vital(&pr.name) && (hover && was_held.is_none() || was_held == Some(pr.pid)) {
+                    over |= hover && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.x > r.right() - 214.0);
                     tail(ui, r, 214.0, ("proc", pr.pid), |ui| {
                         if ui.button("Завершить").clicked() {
                             kill = Some(pr.clone());
                         }
-                        ui.menu_button("Приоритет", |ui| {
+                        let menu = ui.menu_button("Приоритет", |ui| {
                             for (v, s) in [(Priority::High, "Высокий"), (Priority::Normal, "Обычный"), (Priority::Low, "Низкий")] {
                                 if ui.button(s).clicked() {
                                     prio = Some((pr.clone(), v, s));
@@ -285,10 +313,17 @@ impl App {
                                 }
                             }
                         });
+                        if menu.inner.is_some() {
+                            held = Some(pr.pid);
+                        }
                     });
                 }
             }
         });
+        if held.is_some() || over {
+            self.pages.frozen = Some(procs);
+        }
+        self.pages.held = held;
         if let Some(pr) = kill {
             self.ask(format!("Завершить {}?", pr.name), "Несохранённое в этой программе пропадёт.", "Завершить", move |app, _| {
                 app.engine.send(Cmd::Kill { pid: pr.pid, started: pr.started });
@@ -328,6 +363,12 @@ impl App {
             }
         });
         if let Some((s, on)) = flip {
+            // Показываем выбор сразу. Если Windows откажет, список перечитается и вернёт как есть.
+            if !self.act.busy()
+                && let Some(x) = self.pages.startup.value.iter_mut().flatten().find(|x| x.name == s.name && x.approved == s.approved && x.all_users == s.all_users)
+            {
+                x.enabled = on;
+            }
             let msg = if on { format!("{} будет стартовать с Windows", s.name) } else { format!("{} больше не стартует с Windows", s.name) };
             self.act(ui.ctx(), msg, move || sys::set_startup(&s, on));
         }
@@ -384,6 +425,10 @@ impl App {
             }
         });
         match todo {
+            Some((s, None)) if s.microsoft && s.running => {
+                self.ask(format!("Остановить «{}»?", s.title), "Это служба Windows. То, что от неё зависит, перестанет работать, пока вы не запустите её снова или не перезагрузите ПК.", "Остановить",
+                    move |app, ctx| app.act(ctx, "Служба остановлена", move || sys::run_service(&s.name, false)));
+            }
             Some((s, None)) => {
                 let msg = format!("{}: {}", s.title, if s.running { "остановлена" } else { "запущена" });
                 self.act(ui.ctx(), msg, move || sys::run_service(&s.name, !s.running));
@@ -408,7 +453,7 @@ impl App {
             search(ui, &mut self.pages.query, "Найти программу");
             segmented(ui, "psort", &mut self.pages.by_size, &[(false, "По имени"), (true, "По размеру")], 15.0);
             if ui.button("Обновить список").clicked() {
-                self.pages.programs = Job::default();
+                self.pages.programs.refresh();
             }
         });
         let Some(all) = &self.pages.programs.value else { return };
@@ -504,7 +549,7 @@ impl App {
                     }
                     if bin {
                         let b = sys::recycle_bin_bytes();
-                        sys::empty_recycle_bin()?;
+                        sys::empty_recycle_bin().map_err(|e| format!("{e}. Остальное очищено: {}", bytes(freed)))?;
                         freed += b;
                     }
                     Ok(format!("Освобождено {}. Занятые файлы пропущены.", bytes(freed)))
@@ -593,7 +638,7 @@ impl App {
                     }
                 });
                 if hz != now {
-                    self.act(ui.ctx(), format!("Экран работает на {hz} Гц"), move || sys::set_refresh_rate(hz));
+                    self.try_rate(ui.ctx(), now, hz);
                 }
             });
         }
@@ -623,9 +668,13 @@ impl App {
                 self.act(ui.ctx(), "Таймер отменён", sys::cancel_power);
             }
         });
+        if self.pages.delay > 0 {
+            hint(ui, "Когда время выйдет, Windows закроет программы, не спрашивая про несохранённое.");
+        }
+        self.rate_question(ui.ctx());
 
         load(&mut self.pages.tweaks, ui.ctx(), || (0..TWEAKS.len()).map(sys::tweak_state).collect());
-        let Some(state) = self.pages.tweaks.value.clone() else { return };
+        let Some(mut state) = self.pages.tweaks.value.clone() else { return };
         let mut group = "";
         for (i, t) in TWEAKS.iter().enumerate() {
             if t.group != group {
@@ -635,10 +684,59 @@ impl App {
             setting(ui, t.name, t.hint, |ui| {
                 let mut on = state[i];
                 if toggle(ui, &mut on, t.name).changed() {
+                    if !self.act.busy() {
+                        state[i] = on;
+                        self.pages.tweaks.value = Some(state.clone());
+                    }
                     self.act(ui.ctx(), format!("{}: {}", t.name, if on { "включено" } else { "выключено" }), move || sys::set_tweak(i, on));
                 }
             });
         }
+    }
+
+    /// Монитор может принять частоту и показать чёрный экран, поэтому без ответа за 15 секунд возвращаем прежнюю.
+    fn try_rate(&mut self, ctx: &Context, was: u32, hz: u32) {
+        if self.act.busy() {
+            return;
+        }
+        let (until, answer) = (Instant::now() + Duration::from_secs(15), Arc::new(AtomicU8::new(0)));
+        self.pages.hz = Some((hz, until, answer.clone()));
+        self.act(ctx, format!("Экран работает на {hz} Гц"), move || {
+            sys::set_refresh_rate(hz, false)?;
+            while Instant::now() < until && answer.load(Relaxed) == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if answer.load(Relaxed) == 1 {
+                return sys::set_refresh_rate(hz, true);
+            }
+            sys::set_refresh_rate(was, false)?;
+            Err(format!("Вернул {was} Гц"))
+        });
+    }
+
+    fn rate_question(&mut self, ctx: &Context) {
+        let Some((hz, until, answer)) = &self.pages.hz else { return };
+        if !self.act.busy() {
+            self.pages.hz = None;
+            return;
+        }
+        let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+        Modal::new(Id::unique("hz-ask")).frame(Frame::popup(&ctx.global_style()).inner_margin(20.0)).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(format!("Оставить {hz} Гц?")).font(bold(20.0)));
+            ui.add_space(4.0);
+            ui.label(format!("Если картинка пропала или мерцает, ничего не нажимайте: через {left} сек. вернётся прежняя частота."));
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary(ui, "Оставить").clicked() {
+                    answer.store(1, Relaxed);
+                }
+                if ui.button("Вернуть").clicked() {
+                    answer.store(2, Relaxed);
+                }
+            });
+        });
+        ctx.request_repaint_after(Duration::from_millis(200));
     }
 
     // ---- Правила
@@ -686,7 +784,7 @@ impl App {
                     }
                 });
             });
-            let exe = self.pages.new_rule.trim().to_string();
+            let exe = exe_name(&self.pages.new_rule);
             if add && !exe.is_empty() {
                 if self.cfg.app_rules.iter().any(|r| r.exe.eq_ignore_ascii_case(&exe)) {
                     self.say(format!("Для {exe} правило уже есть"), true);
@@ -723,11 +821,18 @@ impl App {
         setting(ui, "Тема", "", |ui| {
             segmented(ui, "theme", &mut self.cfg.theme, &[(Theme::System, "Как в Windows"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")], 15.0);
         });
-        let auto = self.pages.autostart(ui.ctx());
-        setting(ui, "Запускать вместе с Windows", "Сразу в трей и без вопроса о правах. Без этого после перезагрузки вентиляторами снова управляет BIOS", |ui| {
-            if let Some(mut on) = auto
+        load(&mut self.pages.autostart, ui.ctx(), sys::autostart);
+        let st = self.pages.autostart.value.clone();
+        let about = "Сразу в трей и без вопроса о правах. Без этого после перезагрузки вентиляторами снова управляет BIOS";
+        setting_state(ui, "Запускать вместе с Windows", about, st.as_ref().map(|s| (s.note.as_str(), s.bad)), |ui| {
+            if let Some(mut on) = st.as_ref().map(|s| s.on)
                 && toggle(ui, &mut on, "Запускать вместе с Windows").changed()
             {
+                if !self.act.busy()
+                    && let Some(s) = &mut self.pages.autostart.value
+                {
+                    *s = sys::autostart::Status { on, ..Default::default() };
+                }
                 self.act(ui.ctx(), if on { "Автозапуск включён" } else { "Автозапуск выключен" }, move || sys::set_autostart(on));
             }
         });
@@ -764,5 +869,38 @@ impl App {
         });
         ui.add_space(10.0);
         hint(ui, format!("Тяга {}. Датчики: LibreHardwareMonitor (MPL-2.0), драйвер: PawnIO.", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+/// Настройка, у которой под пояснением есть строка о настоящем положении дел.
+fn setting_state(ui: &mut Ui, name: &str, about: &str, state: Option<(&str, bool)>, control: impl FnOnce(&mut Ui)) {
+    let p = pal(ui);
+    ui.horizontal(|ui| {
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(vec2((w - 300.0).max(200.0), 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(name);
+            hint(ui, about);
+            if let Some((note, bad)) = state.filter(|s| !s.0.is_empty()) {
+                ui.add_space(3.0);
+                ui.add(Label::new(RichText::new(note).size(15.0).color(if bad { p.hot } else { p.ink })).wrap());
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    });
+    ui.add_space(4.0);
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.line.gamma_multiply(0.6)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_takes_what_people_paste() {
+        assert_eq!(exe_name(r#" "C:\Games\CS 2\cs2.exe" "#), "cs2.exe");
+        assert_eq!(exe_name("  "), "");
+        assert_eq!(exe_name("Elden Ring"), "Elden Ring.exe");
     }
 }
