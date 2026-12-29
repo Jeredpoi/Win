@@ -141,6 +141,8 @@ impl Backend for Sidecar {
             }
             self.link = Link::Ok;
             self.failures = 0;
+            // Помощник помнит это и после перезапуска самой программы.
+            self.lost |= f.lost;
             return Some(f);
         }
         let died = self.child.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
@@ -157,7 +159,8 @@ impl Backend for Sidecar {
     fn set(&mut self, id: &str, percent: Option<f32>) {
         match percent {
             Some(p) => {
-                self.owned = true;
+                // Карту возвращает драйвер, для него прошлое состояние не нужно.
+                self.owned |= !id.starts_with("/gpu");
                 self.send(&format!("set {id} {p:.1}"));
             }
             None => self.send(&format!("auto {id}")),

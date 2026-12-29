@@ -111,7 +111,7 @@ impl Demo {
                 rpm: Some(if f.rpm < 40.0 { 0.0 } else { f.rpm }),
             })
             .collect();
-        Frame { driver: true, sensors, controls, error: None }
+        Frame { driver: true, sensors, controls, error: None, lost: false }
     }
 }
 
