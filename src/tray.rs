@@ -2,12 +2,17 @@
 use crate::config::Config;
 use crate::engine::Engine;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static HWND_: AtomicIsize = AtomicIsize::new(0);
+/// Окно целиком закрыто другим.
+static COVERED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
@@ -16,11 +21,61 @@ thread_local! {
 pub fn hide_window() {
     unsafe { ShowWindow(HWND_.load(Relaxed) as _, SW_HIDE) };
 }
-/// Спрятанное окно не рисуем: незачем греть процессор.
+/// Спрятанное и целиком закрытое окно не рисуем: незачем греть процессор.
 pub fn visible() -> bool {
-    unsafe { IsWindowVisible(HWND_.load(Relaxed) as _) != 0 }
+    !COVERED.load(Relaxed) && unsafe { IsWindowVisible(HWND_.load(Relaxed) as _) != 0 }
 }
+
+/// Лежит ли поверх окна другое, которое закрывает его целиком. winit на Windows об этом не сообщает.
+fn covered(me: HWND) -> bool {
+    let frame = |h: HWND| unsafe {
+        let mut r = RECT::default();
+        // Без невидимых полей, за которые окно тянут мышью.
+        let ok = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut RECT as _, size_of::<RECT>() as u32) == 0;
+        (ok || GetWindowRect(h, &mut r) != 0).then_some(r)
+    };
+    let cloaked = |h: HWND| unsafe {
+        let mut c = 0u32;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut c as *mut u32 as _, 4) == 0 && c != 0
+    };
+    // Окно на другом рабочем столе.
+    if cloaked(me) {
+        return true;
+    }
+    let Some(m) = frame(me) else { return false };
+    let mut h = me;
+    for _ in 0..500 {
+        h = unsafe { GetWindow(h, GW_HWNDPREV) };
+        if h.is_null() {
+            return false;
+        }
+        let solid = unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 && GetWindowLongW(h, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED | WS_EX_TRANSPARENT) == 0 };
+        if solid
+            && let Some(r) = frame(h)
+            && r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+            && !cloaked(h)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Следит, не закрыто ли окно, и будит его, как только оно открылось.
+fn watch(ctx: eframe::egui::Context) {
+    loop {
+        let h = HWND_.load(Relaxed) as HWND;
+        let up = unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 };
+        let hid = up && unsafe { GetForegroundWindow() } != h && covered(h);
+        if COVERED.swap(hid, Relaxed) && !hid {
+            ctx.request_repaint();
+        }
+        std::thread::sleep(Duration::from_millis(if up { 250 } else { 1000 }));
+    }
+}
+
 pub fn show_window(h: isize) {
+    COVERED.store(false, Relaxed);
     unsafe {
         let h = h as _;
         ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
@@ -57,6 +112,8 @@ impl Tray {
         {
             HWND_.store(w.hwnd.get(), Relaxed);
         }
+        let ctx = cc.egui_ctx.clone();
+        let _ = std::thread::Builder::new().name("watch".into()).spawn(move || watch(ctx));
         let (rgba, size) = crate::icon();
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu(cfg)))

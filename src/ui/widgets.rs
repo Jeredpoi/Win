@@ -39,6 +39,34 @@ pub fn two_lines(ui: &Ui, r: Rect, name: impl Into<String>, note: impl Into<Stri
     cell(ui, at(10.0), note, text(14.0), pal(ui).muted, Align::Min);
 }
 
+fn calm_id() -> Id {
+    Id::unique("calm")
+}
+/// Когда движение выключено или окна не видно, показания меняются сразу.
+pub fn set_calm(ctx: &Context, calm: bool) {
+    ctx.data_mut(|d| d.insert_temp(calm_id(), calm));
+}
+
+/// Плавная смена показания. В отличие от анимаций egui не просит лишних кадров:
+/// датчики меняются каждую секунду, и иначе окно рисовалось бы без остановки.
+pub fn ease(ui: &Ui, id: Id, to: f32, secs: f32) -> f32 {
+    let now = ui.input(|i| i.time);
+    ui.data_mut(|d| {
+        let calm = d.get_temp(calm_id()).unwrap_or(false);
+        let was: Option<(f32, f32, f64)> = d.get_temp(id);
+        let at = |(from, to, start): (f32, f32, f64)| lerp(from..=to, (((now - start) as f32) / secs).clamp(0.0, 1.0));
+        let next = match was {
+            Some(w) if !calm && w.1 == to => w,
+            Some(w) if !calm => (at(w), to, now),
+            _ => (to, to, now),
+        };
+        if was != Some(next) {
+            d.insert_temp(id, next);
+        }
+        at(next)
+    })
+}
+
 pub fn heading(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).font(bold(26.0)));
 }

@@ -40,7 +40,7 @@ impl App {
         let all = ui.available_rect_before_wrap();
         let strip = 200.0;
         let (scheme, hist) = all.split_top_bottom_at_y(all.bottom() - strip);
-        self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.cfg.animate);
+        self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.step);
         let preset = self.cfg.preset(&self.live.preset);
         let target = preset.filter(|p| p.default_mode == Mode::Smart || p.fans.values().any(|m| *m == Mode::Smart)).map(|p| p.smart.target);
         charts::history(ui, hist.shrink2(vec2(20.0, 8.0)), &self.live, self.cooling.span.get_or_insert(300), target);
@@ -129,8 +129,8 @@ impl App {
         ui.add(TextEdit::singleline(&mut fan.label).font(bold(20.0)).frame(Frame::NONE).desired_width(f32::INFINITY).char_limit(32))
             .on_hover_text("Нажмите, чтобы переименовать");
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
-        let ease = |n: &str, v: f32| ui.ctx().animate_value_with_time(Id::unique((n, &id)), v, 0.8);
-        let (rpm, pct) = (ease("rpm", ctl.rpm.unwrap_or(0.0)), ease("pct", ctl.value.unwrap_or(0.0)));
+        let soft = |n: &str, v: f32| ease(ui, Id::unique((n, &id)), v, 0.8);
+        let (rpm, pct) = (soft("rpm", ctl.rpm.unwrap_or(0.0)), soft("pct", ctl.value.unwrap_or(0.0)));
         let g = ui.painter();
         let r = g.text(rect.left_center(), Align2::LEFT_CENTER, format!("{rpm:.0}"), num(62.0), p.ink);
         g.text(r.right_bottom() + vec2(8.0, -12.0), Align2::LEFT_BOTTOM, "об/мин", text(16.0), p.muted);

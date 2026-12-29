@@ -45,6 +45,19 @@ const NAV: [&[(Page, &str)]; 4] = [
     &[(Page::Rules, "Правила"), (Page::Settings, "Настройки")],
 ];
 
+/// Раз в столько приходят новые показания: чаще рисовать неподвижное незачем.
+const REST: Duration = Duration::from_secs(1);
+
+/// Промежуток между шагами движения. Активное окно идёт за экраном, но не чаще 75 раз в секунду:
+/// на 144 Гц разницы не видно, а видеокарта греется вдвое сильнее. Без фокуса ровные 18 кадров.
+fn rhythm(moving: bool, seen: bool, focused: bool) -> Duration {
+    match (moving && seen, focused) {
+        (false, _) => REST,
+        (true, true) => Duration::from_millis(13),
+        (true, false) => Duration::from_millis(55),
+    }
+}
+
 type Action = Box<dyn FnOnce(&mut App, &Context)>;
 
 struct Confirm {
@@ -60,6 +73,10 @@ pub struct App {
     demo: bool,
     cfg: Config,
     live: Live,
+    live_at: Instant,
+    /// Последний шаг движения на схеме и сколько секунд он занял. `None`: движение выключено.
+    beat: Instant,
+    step: Option<f32>,
     toast: Option<(String, bool, Instant)>,
     confirm: Option<Confirm>,
     /// Одно действие с системой за раз; потом перечитываем списки.
@@ -88,6 +105,9 @@ impl App {
             demo,
             cfg,
             live,
+            live_at: Instant::now(),
+            beat: Instant::now(),
+            step: None,
             toast: None,
             confirm: None,
             act: Job::default(),
@@ -117,6 +137,25 @@ impl App {
         }
         let ok = ok.into();
         self.act.start(ctx, move || f().map(|_| ok));
+    }
+
+    /// Решает, двигать ли схему в этом кадре. Мышь над окном без фокуса вызывает лишние кадры:
+    /// подсветка в них отвечает сразу, а вентиляторы ждут своего шага, иначе они то летят, то замирают.
+    fn pace(&mut self, ctx: &Context) -> Duration {
+        let (focused, seen) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), !i.viewport().minimized.unwrap_or(false) && !i.viewport().occluded.unwrap_or(false)));
+        #[cfg(windows)]
+        let seen = seen && crate::tray::visible();
+        let period = rhythm(self.page == Page::Cooling && self.cfg.animate, seen, focused);
+        let passed = self.beat.elapsed();
+        // Таймер будит с точностью около миллисекунды.
+        let due = period == REST || passed + Duration::from_millis(1) >= period;
+        // Настоящее время, а не `stable_dt`: тот при редких кадрах всегда отвечает «1/60».
+        self.step = self.cfg.animate.then(|| if due && period != REST { passed.as_secs_f32().min(0.25) } else { 0.0 });
+        if due {
+            self.beat = Instant::now();
+        }
+        set_calm(ctx, period == REST);
+        period
     }
 
     fn nav(&mut self, ui: &mut Ui) {
@@ -265,7 +304,11 @@ impl eframe::App for App {
         let note = {
             let mut g = self.engine.lock();
             self.cfg = g.cfg.clone();
-            self.live = g.live.clone();
+            // Показания приходят раз в секунду, копировать всю историю на каждый кадр незачем.
+            if g.live.seq != self.live.seq || self.live_at.elapsed() > Duration::from_millis(250) {
+                self.live = g.live.clone();
+                self.live_at = Instant::now();
+            }
             g.note.take()
         };
         if let Some((s, e)) = note {
@@ -280,6 +323,7 @@ impl eframe::App for App {
             self.energy.reload();
         }
         let before = self.cfg.clone();
+        let period = self.pace(&ctx);
         self.engine.want_procs.store(matches!(self.page, Page::Processes | Page::Rules | Page::Energy), Relaxed);
 
         let p = pal(ui);
@@ -326,14 +370,25 @@ impl eframe::App for App {
                 crate::tray::hide_window();
             }
         }
-        let awake = ctx.input(|i| i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false));
-        #[cfg(windows)]
-        let awake = awake && crate::tray::visible();
-        let moving = self.page == Page::Cooling && self.cfg.animate && awake;
-        ctx.request_repaint_after(if moving { Duration::from_millis(16) } else { Duration::from_millis(1000) });
+        ctx.request_repaint_after(if period == REST { REST } else { period.saturating_sub(self.beat.elapsed()) });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.engine.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_steady_without_focus_and_rare_when_nobody_looks() {
+        let fps = |moving, seen, focused| 1.0 / rhythm(moving, seen, focused).as_secs_f32();
+        assert!((15.0..=20.0).contains(&fps(true, true, false)));
+        assert!((60.0..=80.0).contains(&fps(true, true, true)));
+        for (moving, seen, focused) in [(true, false, false), (true, false, true), (false, true, true), (false, true, false)] {
+            assert_eq!(fps(moving, seen, focused), 1.0);
+        }
     }
 }

@@ -6,6 +6,7 @@ mod rotor;
 mod scene;
 
 use super::theme::*;
+use super::widgets::ease;
 use crate::config::{Config, Place};
 use crate::engine::Live;
 use crate::hw::Control;
@@ -82,10 +83,10 @@ fn mount(place: Place, i: usize, n: usize, water: bool) -> Rotor {
 }
 
 impl CaseView {
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, live: &Live, cfg: &Config, selected: &mut Option<String>, animate: bool) {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, live: &Live, cfg: &Config, selected: &mut Option<String>, step: Option<f32>) {
         let p = pal(ui);
         let g = ui.painter_at(rect);
-        let dt = if animate { ui.input(|i| i.stable_dt).min(0.1) } else { 0.0 };
+        let (animate, dt) = (step.is_some(), step.unwrap_or(0.0));
 
         // Корпус держит пропорции и стоит по центру.
         let k = (rect.width() / OUTER.width()).min(rect.height() / OUTER.height());
@@ -125,9 +126,9 @@ impl CaseView {
         };
         let (looks, focus): (Vec<Look>, Vec<Option<Rect>>) = fans.iter().map(|(c, _, r)| self.touch(ui, shown(&s, r), c, cfg, live.stalled.contains(&c.id), selected)).unzip();
 
-        let ease = |name: &str, v: f32| ui.ctx().animate_value_with_time(Id::unique(("case", name)), v, 0.9);
+        let soft = |name: &str, v: f32| ease(ui, Id::unique(("case", name)), v, 0.9);
         let i = &live.inputs;
-        let (cpu, gpu) = (ease("cpu", hotness(i.cpu)), ease("gpu", hotness(i.gpu)));
+        let (cpu, gpu) = (soft("cpu", hotness(i.cpu)), soft("gpu", hotness(i.gpu)));
 
         let foot = if ui.visuals().dark_mode { lit(p.raised, 0.62) } else { p.ink };
         for x in [38.0, 404.0] {
@@ -231,7 +232,7 @@ impl CaseView {
         // Показания стоят у самого железа: у процессора рядом с башней, у карты на её торце.
         let small = |s: f32| (s * k).max(12.0);
         let grade = |t: Option<f32>, name: &str| {
-            let t = t.map(|t| ease(name, t));
+            let t = t.map(|t| soft(name, t));
             (t.map_or("–".into(), |t| format!("{t:.0}°")), heat_color(hotness(t)).lerp_to_gamma(CHAMBER_INK, 0.25))
         };
         let (t, c) = grade(i.cpu, "cpu-t");
@@ -248,7 +249,7 @@ impl CaseView {
         if seen.is_empty() {
             g.text(deck, Align2::LEFT_CENTER, "Вентиляторы пока не найдены", text(small(17.0)), CHAMBER_INK);
         } else if let Some(w) = live.history.back().and_then(|s| s.watts) {
-            let r = g.text(deck, Align2::LEFT_CENTER, format!("{:.0} Вт", ease("watts", w)), num(30.0 * k), CHAMBER_INK);
+            let r = g.text(deck, Align2::LEFT_CENTER, format!("{:.0} Вт", soft("watts", w)), num(30.0 * k), CHAMBER_INK);
             g.text(pos2(r.right() + 10.0 * k, r.center().y + 2.0 * k), Align2::LEFT_CENTER, "процессор и видеокарта", text(small(13.0)), CHAMBER_MUTED);
         }
     }
@@ -268,7 +269,7 @@ impl CaseView {
         let look = Look {
             angle,
             rpm,
-            part: ui.ctx().animate_value_with_time(resp.id.with("pct"), ctl.value.unwrap_or(0.0) / 100.0, 0.8),
+            part: ease(ui, resp.id.with("pct"), ctl.value.unwrap_or(0.0) / 100.0, 0.8),
             on: ui.ctx().animate_bool_with_time(resp.id.with("on"), selected.as_deref() == Some(&ctl.id), 0.16),
             hover: ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12),
             stalled,

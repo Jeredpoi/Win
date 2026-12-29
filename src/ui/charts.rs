@@ -1,6 +1,6 @@
 use super::theme::*;
 use crate::control::curve_at;
-use super::widgets::segmented;
+use super::widgets::{ease, segmented};
 use crate::engine::{Live, Sample};
 use eframe::egui::*;
 use std::collections::VecDeque;
@@ -247,8 +247,7 @@ pub fn curve_editor(ui: &mut Ui, points: &mut Vec<(f32, f32)>, now: Option<(f32,
     shade(&g, &line, plot.bottom(), p.ink, 0.22);
     g.add(Shape::line(line, Stroke::new(2.5, p.ink)));
     if let Some((t, v)) = now {
-        let ease = |n: &str, v: f32| ui.ctx().animate_value_with_time(resp.id.with(n), v, 0.8);
-        let (t, v) = (ease("now-t", t), ease("now-v", v));
+        let (t, v) = (ease(ui, resp.id.with("now-t"), t, 0.8), ease(ui, resp.id.with("now-v"), v, 0.8));
         let c = to((t.clamp(20.0, 100.0), v));
         g.add(Shape::dashed_line(&[pos2(c.x, plot.bottom()), c], Stroke::new(1.5, p.heat(t)), 4.0, 3.0));
         g.circle(c, 5.5, p.heat(t), Stroke::new(2.0, p.raised));
