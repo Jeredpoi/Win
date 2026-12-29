@@ -40,7 +40,7 @@ impl App {
         let all = ui.available_rect_before_wrap();
         let strip = 200.0;
         let (scheme, hist) = all.split_top_bottom_at_y(all.bottom() - strip);
-        self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.cfg.animate);
+        self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.cfg.animate && on_screen());
         let preset = self.cfg.preset(&self.live.preset);
         let target = preset.filter(|p| p.default_mode == Mode::Smart || p.fans.values().any(|m| *m == Mode::Smart)).map(|p| p.smart.target);
         charts::history(ui, hist.shrink2(vec2(20.0, 8.0)), &self.live, self.cooling.span.get_or_insert(300), target);

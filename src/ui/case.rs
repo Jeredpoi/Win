@@ -125,7 +125,7 @@ impl CaseView {
         };
         let (looks, focus): (Vec<Look>, Vec<Option<Rect>>) = fans.iter().map(|(c, _, r)| self.touch(ui, shown(&s, r), c, cfg, live.stalled.contains(&c.id), selected)).unzip();
 
-        let ease = |name: &str, v: f32| ui.ctx().animate_value_with_time(Id::unique(("case", name)), v, 0.9);
+        let ease = |name: &str, v: f32| ui.ctx().animate_value_with_time(Id::unique(("case", name)), v, if animate { 0.9 } else { 0.0 });
         let i = &live.inputs;
         let (cpu, gpu) = (ease("cpu", hotness(i.cpu)), ease("gpu", hotness(i.gpu)));
 
