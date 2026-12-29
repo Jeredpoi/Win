@@ -1,6 +1,7 @@
 mod case;
 mod charts;
 mod cooling;
+mod network;
 mod pages;
 pub mod theme;
 mod widgets;
@@ -63,6 +64,7 @@ pub struct App {
     act: Job<Res<String>>,
     cooling: cooling::State,
     pages: pages::State,
+    network: network::State,
     #[cfg(windows)]
     tray: Option<crate::tray::Tray>,
 }
@@ -88,6 +90,7 @@ impl App {
             act: Job::default(),
             cooling: Default::default(),
             pages: Default::default(),
+            network: Default::default(),
         }
     }
 

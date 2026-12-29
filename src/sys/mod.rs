@@ -1,5 +1,7 @@
 //! Всё системное, кроме железа. `win` работает с Windows, `stub` даёт примеры для --demo на других ОС.
 pub mod clean;
+pub mod dns;
+pub mod link;
 #[cfg(not(windows))]
 mod stub;
 #[cfg(windows)]
@@ -97,37 +99,6 @@ pub enum PowerAction {
     Sleep,
     Restart,
     Shutdown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dns {
-    Auto,
-    Cloudflare,
-    Google,
-    Quad9,
-    Yandex,
-}
-
-impl Dns {
-    pub const ALL: [Dns; 5] = [Dns::Auto, Dns::Cloudflare, Dns::Google, Dns::Quad9, Dns::Yandex];
-    pub fn name(self) -> &'static str {
-        match self {
-            Dns::Auto => "От провайдера",
-            Dns::Cloudflare => "Cloudflare",
-            Dns::Google => "Google",
-            Dns::Quad9 => "Quad9",
-            Dns::Yandex => "Яндекс",
-        }
-    }
-    pub fn servers(self) -> &'static str {
-        match self {
-            Dns::Auto => "",
-            Dns::Cloudflare => "1.1.1.1,1.0.0.1",
-            Dns::Google => "8.8.8.8,8.8.4.4",
-            Dns::Quad9 => "9.9.9.9,149.112.112.112",
-            Dns::Yandex => "77.88.8.8,77.88.8.1",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

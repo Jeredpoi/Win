@@ -73,15 +73,8 @@ pub fn set_priority(_: u32, _: Priority) -> Res<()> {
     Err(DEMO.into())
 }
 
-pub fn set_dns(_: Dns) -> Res<()> {
-    Err(DEMO.into())
-}
 pub fn flush_dns() -> Res<()> {
     Err(DEMO.into())
-}
-pub fn ping(_: &str) -> Option<u32> {
-    std::thread::sleep(std::time::Duration::from_millis(120));
-    Some(14)
 }
 
 static TWEAKED: Mutex<RefCell<Vec<usize>>> = Mutex::new(RefCell::new(vec![]));
