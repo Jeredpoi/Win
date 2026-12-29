@@ -2,6 +2,7 @@ mod case;
 mod charts;
 mod cooling;
 mod energy;
+mod network;
 mod pages;
 pub mod theme;
 mod widgets;
@@ -66,6 +67,7 @@ pub struct App {
     cooling: cooling::State,
     pages: pages::State,
     energy: energy::State,
+    network: network::State,
     #[cfg(windows)]
     tray: Option<crate::tray::Tray>,
 }
@@ -92,6 +94,7 @@ impl App {
             cooling: Default::default(),
             pages: Default::default(),
             energy: Default::default(),
+            network: Default::default(),
         }
     }
 

@@ -2,7 +2,7 @@ use super::*;
 use crate::config::{AppRule, Limits, Theme};
 use crate::engine::Proc;
 use crate::sys::clean::{self, Entry};
-use crate::sys::{Dns, Plan, PowerAction, Priority, Program, Service, Start, Startup, TWEAKS};
+use crate::sys::{Plan, PowerAction, Priority, Program, Service, Start, Startup, TWEAKS};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -31,7 +31,6 @@ pub struct State {
     dir: Option<PathBuf>,
     entries: Job<Vec<Entry>>,
     scan_stop: Arc<AtomicBool>,
-    ping: Job<Option<u32>>,
     tweaks: Job<Vec<bool>>,
     rates: Job<(u32, Vec<u32>)>,
     autostart: Job<bool>,
@@ -56,7 +55,6 @@ impl Default for State {
             dir: None,
             entries: Job::default(),
             scan_stop: Arc::default(),
-            ping: Job::default(),
             tweaks: Job::default(),
             rates: Job::default(),
             autostart: Job::default(),
@@ -91,7 +89,7 @@ pub(super) fn load<T: Send + 'static>(j: &mut Job<T>, ctx: &Context, f: impl FnO
     j.poll();
 }
 
-fn cols(rect: Rect, widths: &[f32]) -> Vec<Rect> {
+pub(super) fn cols(rect: Rect, widths: &[f32]) -> Vec<Rect> {
     // Ноль значит «всё, что осталось».
     let fixed: f32 = widths.iter().sum::<f32>() + 14.0 * (widths.len() - 1) as f32;
     let mut x = rect.left();
@@ -557,56 +555,6 @@ impl App {
             self.pages.entries.value = None;
             self.pages.entries.start(ui.ctx(), move || clean::children(&dir, stop));
         }
-    }
-
-    // ---- Сеть
-
-    fn network(&mut self, ui: &mut Ui) {
-        let p = pal(ui);
-        heading(ui, "Сеть");
-        for n in &self.live.nics {
-            let (r, _) = row(ui, 58.0);
-            let c = cols(r, &[0.0, 170.0, 170.0]);
-            let (a, b) = c[0].split_top_bottom_at_fraction(0.55);
-            cell(ui, a, &n.name, bold(17.0), p.ink, Align::Min);
-            cell(ui, b, &n.ip, text(15.0), p.muted, Align::Min);
-            for (c, now, total, what) in [(c[1], n.down, n.total_down, "принято"), (c[2], n.up, n.total_up, "отдано")] {
-                let (a, b) = c.split_top_bottom_at_fraction(0.55);
-                cell(ui, a, format!("{}/с", bytes(now)), num(24.0), p.ink, Align::Max);
-                cell(ui, b, format!("{what} {}", bytes(total)), text(14.0), p.muted, Align::Max);
-            }
-        }
-        if self.live.nics.is_empty() {
-            hint(ui, "Активных подключений нет.");
-        }
-        section(ui, "Соединение");
-        self.pages.ping.poll();
-        let note = match &self.pages.ping.value {
-            None => "Время ответа сервера 1.1.1.1".to_string(),
-            Some(None) => "Сервер не ответил: интернета нет или соединение закрыто файрволом".into(),
-            Some(Some(ms)) => format!("Ответ за {ms} мс"),
-        };
-        setting(ui, "Задержка", &note, |ui| {
-            if ui.add_enabled(!self.pages.ping.busy(), Button::new("Измерить")).clicked() {
-                self.pages.ping.start(ui.ctx(), || {
-                    (0..4).filter_map(|_| sys::ping("1.1.1.1:443")).min()
-                });
-            }
-        });
-        setting(ui, "Кэш DNS", "Сбросьте, если сайт переехал или не открывается", |ui| {
-            if ui.button("Сбросить").clicked() {
-                self.act(ui.ctx(), "Кэш DNS сброшен", sys::flush_dns);
-            }
-        });
-        section(ui, "DNS-сервер");
-        hint(ui, "Применится ко всем подключённым сетевым картам. «От провайдера» возвращает как было до ручных настроек.");
-        ui.horizontal_wrapped(|ui| {
-            for d in Dns::ALL {
-                if ui.button(d.name()).on_hover_text(if d == Dns::Auto { "Адрес выдаёт роутер" } else { d.servers() }.replace(',', ", ")).clicked() {
-                    self.act(ui.ctx(), format!("DNS: {}", d.name()), move || sys::set_dns(d));
-                }
-            }
-        });
     }
 
     // ---- Windows

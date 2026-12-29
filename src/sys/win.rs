@@ -6,6 +6,8 @@ use std::process::Command;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::NetworkManagement::IpHelper::*;
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
@@ -50,11 +52,6 @@ pub(super) fn run(c: &mut Command) -> Res<()> {
         Ok(o) => Err(format!("Windows отказала, код {}", o.status.code().unwrap_or(-1))),
         Err(e) => Err(e.to_string()),
     }
-}
-fn powershell(script: &str) -> Command {
-    let mut c = system(r"WindowsPowerShell\v1.0\powershell.exe");
-    c.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    c
 }
 
 // ---- Питание
@@ -334,25 +331,86 @@ pub fn set_priority(pid: u32, p: Priority) -> Res<()> {
 
 // ---- Сеть
 
-pub fn set_dns(d: Dns) -> Res<()> {
-    let tail = if d == Dns::Auto {
-        "-ResetServerAddresses".to_string()
-    } else {
-        format!("-ServerAddresses {}", d.servers().split(',').map(|s| format!("'{s}'")).collect::<Vec<_>>().join(","))
+const TCPIP: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
+
+/// `{xxxxxxxx-xxxx-…}` из реестра в GUID. Всё лишнее не проходит.
+fn parse_guid(s: &str) -> Option<GUID> {
+    let hex: String = s.strip_prefix('{')?.strip_suffix('}')?.split('-').collect();
+    (hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| GUID::from_u128(u128::from_str_radix(&hex, 16).unwrap()))
+}
+
+/// Адрес, с которого Windows выходит в интернет. Соединение UDP ничего не отправляет.
+fn route_ip() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("1.1.1.1:53").ok()?;
+    Some(s.local_addr().ok()?.ip().to_string())
+}
+
+/// Подключённые физические карты с адресом и их DNS. Мост Hyper-V считаем, если интернет идёт через него.
+pub fn dns_adapters() -> Vec<dns::Adapter> {
+    let Ok(root) = hive(true).open_subkey(TCPIP) else { return vec![] };
+    let route = route_ip();
+    let mut out = vec![];
+    for guid in root.enum_keys().flatten() {
+        let (Some(g), Ok(k)) = (parse_guid(&guid), root.open_subkey(&guid)) else { continue };
+        let s = |n: &str| k.get_value::<String, _>(n).unwrap_or_default();
+        let mut ips = k.get_value::<Vec<String>, _>("IPAddress").unwrap_or_default();
+        ips.push(s("DhcpIPAddress"));
+        ips.retain(|a| !a.is_empty() && a != "0.0.0.0");
+        if ips.is_empty() {
+            continue;
+        }
+        let main = route.as_ref().is_some_and(|r| ips.contains(r));
+        let mut row = MIB_IF_ROW2::default();
+        // Адрес в реестре остаётся и у отключённой карты, поэтому спрашиваем, работает ли она.
+        let ok = unsafe { ConvertInterfaceGuidToLuid(&g, &mut row.InterfaceLuid) == ERROR_SUCCESS && GetIfEntry2(&mut row) == ERROR_SUCCESS };
+        let hardware = row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+        let bridge = main && String::from_utf16_lossy(&row.Description).starts_with("Hyper-V");
+        if !ok || row.OperStatus != IfOperStatusUp || !(hardware || bridge) {
+            continue;
+        }
+        let list = |n: &str| dns::parse_list(&s(n));
+        let set = dns::Saved { servers: list("NameServer"), profile: list("ProfileNameServer"), guid };
+        out.push(dns::Adapter { set, dhcp: list("DhcpNameServer"), main });
+    }
+    out
+}
+
+/// Меняет DNS одной карты только для IPv4 и без командной строки. Пустой список значит «автоматически».
+pub fn write_dns(s: &dns::Saved) -> Res<()> {
+    let g = parse_guid(&s.guid).ok_or("Неверный номер сетевой карты")?;
+    let read = |n: &str| {
+        let k = hive(true).open_subkey(format!(r"{TCPIP}\{}", s.guid)).ok()?;
+        Some(dns::parse_list(&k.get_value::<String, _>(n).unwrap_or_default()))
     };
-    run(&mut powershell(&format!(
-        "$ErrorActionPreference='Stop'; Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Set-DnsClientServerAddress {tail}; Clear-DnsClientCache"
-    )))
+    // Карту вынули из компьютера: возвращать нечего.
+    let Some(profile) = read("ProfileNameServer") else { return Ok(()) };
+    let (mut name, mut prof) = (wide(&dns::join(&s.servers, ",")), wide(&dns::join(&s.profile, ",")));
+    let mut set = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        Flags: DNS_SETTING_NAMESERVER as u64,
+        NameServer: name.as_mut_ptr(),
+        ..Default::default()
+    };
+    if profile != s.profile {
+        set.Flags |= DNS_SETTING_PROFILE_NAMESERVER as u64;
+        set.ProfileNameServer = prof.as_mut_ptr();
+    }
+    match unsafe { SetInterfaceDnsSettings(g, &set) } {
+        ERROR_SUCCESS => {}
+        e => return Err(std::io::Error::from_raw_os_error(e as i32).to_string()),
+    }
+    // Реестру даём полсекунды догнать.
+    for _ in 0..5 {
+        if read("NameServer").as_ref() == Some(&s.servers) && read("ProfileNameServer").as_ref() == Some(&s.profile) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err("настройки не сохранились".into())
 }
 pub fn flush_dns() -> Res<()> {
     run(system("ipconfig.exe").arg("/flushdns"))
-}
-/// Время TCP-соединения, мс. Не требует разбирать вывод ping на разных языках.
-pub fn ping(addr: &str) -> Option<u32> {
-    let a: std::net::SocketAddr = addr.parse().ok()?;
-    let t = std::time::Instant::now();
-    std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(2)).ok()?;
-    Some(t.elapsed().as_millis() as u32)
 }
 
 // ---- Твики
