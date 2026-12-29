@@ -1,0 +1,5 @@
+/target
+/dist
+sensor/bin
+sensor/obj
+graphify-out

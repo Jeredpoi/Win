@@ -1,0 +1,30 @@
+[package]
+name = "tyaga"
+version = "0.1.0"
+edition = "2024"
+description = "Управление вентиляторами и системой для Windows"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.40.5"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.29.0"
+raw-window-handle = "0.6"
+winreg = "0.56.0"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_System_Threading", "Win32_System_Shutdown", "Win32_System_Power",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Security", "Win32_System_SystemInformation",
+  "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_System_Services", "Win32_System_Com",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

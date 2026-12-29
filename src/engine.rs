@@ -1,0 +1,609 @@
+//! Фоновый поток: опрос, регулятор, правила, запись настроек. Работает и когда окно спрятано.
+use crate::config::{Config, Mode, Place};
+use crate::control::{Ctx, FanState, Inputs, Learned, Why};
+use crate::hw::{Backend, Frame, Link};
+use crate::sys;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+pub const HISTORY: usize = 3600;
+
+#[derive(Clone, Copy, Default)]
+pub struct Sample {
+    pub cpu: Option<f32>,
+    pub gpu: Option<f32>,
+    /// Средние обороты в процентах.
+    pub fans: f32,
+    pub watts: Option<f32>,
+}
+
+#[derive(Clone)]
+pub struct Proc {
+    pub pid: u32,
+    pub started: u64,
+    pub name: String,
+    pub cpu: f32,
+    pub mem: u64,
+    pub disk: u64,
+}
+
+#[derive(Clone)]
+pub struct Volume {
+    pub mount: String,
+    pub name: String,
+    pub free: u64,
+    pub total: u64,
+}
+
+#[derive(Clone)]
+pub struct Nic {
+    pub name: String,
+    pub ip: String,
+    pub down: u64,
+    pub up: u64,
+    pub total_down: u64,
+    pub total_up: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct Info {
+    pub cpu: String,
+    pub os: String,
+    pub cores: usize,
+    pub threads: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Calibration {
+    pub fan: String,
+    pub progress: f32,
+}
+
+#[derive(Clone)]
+pub struct Live {
+    pub link: Link,
+    pub frame: Frame,
+    pub inputs: Inputs,
+    pub history: VecDeque<Sample>,
+    pub cores: Vec<f32>,
+    pub mhz: u64,
+    pub mem: (u64, u64),
+    pub procs: Arc<Vec<Proc>>,
+    pub volumes: Vec<Volume>,
+    pub nics: Vec<Nic>,
+    pub info: Info,
+    /// Пресет, который работает сейчас, и причина, если его выбрало правило.
+    pub preset: String,
+    pub reason: Option<String>,
+    pub critical: bool,
+    /// Почему каждый вентилятор крутится именно так и сколько ступеней нагрузки он изучил.
+    pub why: HashMap<String, (Why, usize)>,
+    /// Должны крутиться, но стоят.
+    pub stalled: Vec<String>,
+    /// Когда добавлена последняя точка истории: график едет плавно между точками.
+    pub sampled: Instant,
+    pub calibration: Option<Calibration>,
+    pub logging: bool,
+    pub uptime: u64,
+}
+
+pub enum Cmd {
+    Kill { pid: u32, started: u64 },
+    Calibrate(String),
+    CancelCalibration,
+    RestartSensors,
+    Log(bool),
+    Stop(Sender<()>),
+}
+
+pub struct Shared {
+    pub cfg: Config,
+    pub live: Live,
+    /// Последнее, что стоит сказать человеку: текст и признак ошибки.
+    pub note: Option<(String, bool)>,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    shared: Arc<Mutex<Shared>>,
+    tx: Sender<Cmd>,
+    /// Список процессов нужен не всегда, а стоит он дорого.
+    pub want_procs: Arc<AtomicBool>,
+}
+
+struct Calib {
+    fan: String,
+    step: usize,
+    since: Instant,
+    rpm: Vec<(f32, f32)>,
+}
+const CALIB_STEPS: [f32; 10] = [100.0, 80.0, 60.0, 50.0, 40.0, 30.0, 25.0, 20.0, 10.0, 0.0];
+/// Сколько секунд ждать оборотов, прежде чем считать вентилятор вставшим.
+const STALL_AFTER: f32 = 10.0;
+const CALIB_WAIT: Duration = Duration::from_secs(4);
+
+impl Engine {
+    pub fn start(backend: Box<dyn Backend>, cfg: Config, persist: bool) -> Self {
+        let live = Live {
+            link: Link::Starting,
+            frame: Frame::default(),
+            inputs: Inputs::default(),
+            history: VecDeque::new(),
+            cores: vec![],
+            mhz: 0,
+            mem: (0, 1),
+            procs: Arc::default(),
+            volumes: vec![],
+            nics: vec![],
+            info: Info::default(),
+            preset: cfg.active.clone(),
+            reason: None,
+            critical: false,
+            why: HashMap::new(),
+            stalled: vec![],
+            sampled: Instant::now(),
+            calibration: None,
+            logging: false,
+            uptime: 0,
+        };
+        let shared = Arc::new(Mutex::new(Shared { cfg, live, note: None }));
+        let (tx, rx) = channel();
+        let e = Self { shared, tx, want_procs: Arc::default() };
+        let me = e.clone();
+        std::thread::Builder::new().name("engine".into()).spawn(move || Worker::new(me, backend, persist).run(rx)).unwrap();
+        e
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn send(&self, c: Cmd) {
+        let _ = self.tx.send(c);
+    }
+    /// Отдать вентиляторы BIOS, сохранить настройки, дождаться.
+    pub fn stop(&self) {
+        let (tx, rx) = channel();
+        self.send(Cmd::Stop(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(7));
+    }
+}
+
+struct Worker {
+    e: Engine,
+    hw: Box<dyn Backend>,
+    persist: bool,
+    sys: Option<System>,
+    nets: Option<Networks>,
+    disks: Option<Disks>,
+    fans: HashMap<String, FanState>,
+    /// Память умного режима, ключ «пресет|вентилятор».
+    memory: HashMap<String, Learned>,
+    memory_saved: HashMap<String, Learned>,
+    running_preset: String,
+    /// Секунды, которые вентилятор стоит вопреки команде.
+    stall: HashMap<String, f32>,
+    sent: HashMap<String, Option<f32>>,
+    calib: Option<Calib>,
+    last_frame: Option<Instant>,
+    saved: Config,
+    plan: Option<String>,
+    log: Option<std::fs::File>,
+    tick: u64,
+}
+
+impl Worker {
+    fn new(e: Engine, hw: Box<dyn Backend>, persist: bool) -> Self {
+        let saved = e.lock().cfg.clone();
+        let memory: HashMap<String, Learned> = std::fs::read(Config::dir().join("learned.json"))
+            .ok()
+            .filter(|_| persist)
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self {
+            e,
+            hw,
+            persist,
+            sys: System::new().ok(),
+            nets: Networks::new_with_refreshed_list().ok(),
+            disks: Disks::new_with_refreshed_list().ok(),
+            fans: HashMap::new(),
+            memory_saved: memory.clone(),
+            memory,
+            running_preset: String::new(),
+            stall: HashMap::new(),
+            sent: HashMap::new(),
+            calib: None,
+            last_frame: None,
+            saved,
+            plan: None,
+            log: None,
+            tick: 0,
+        }
+    }
+
+    fn run(mut self, rx: Receiver<Cmd>) {
+        self.info();
+        let mut next = Instant::now();
+        let mut last = Instant::now();
+        loop {
+            while let Ok(c) = rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                match c {
+                    Cmd::Stop(done) => {
+                        self.save();
+                        self.save_memory();
+                        drop(self.hw);
+                        let _ = done.send(());
+                        return;
+                    }
+                    c => self.command(c),
+                }
+            }
+            next = Instant::now() + Duration::from_secs(1);
+            // После сна ПК проходит много времени; регулятору такой шаг скармливать нельзя.
+            let dt = last.elapsed().as_secs_f32().clamp(0.2, 3.0);
+            last = Instant::now();
+            self.system();
+            self.hardware(dt);
+            self.save();
+            if self.tick % 120 == 119 {
+                self.save_memory();
+            }
+            self.tick += 1;
+        }
+    }
+
+    fn note(&self, text: impl Into<String>, error: bool) {
+        self.e.lock().note = Some((text.into(), error));
+    }
+
+    fn command(&mut self, c: Cmd) {
+        match c {
+            Cmd::Kill { pid, started } => {
+                let Some(p) = self.sys.as_ref().and_then(|s| s.process(sysinfo::Pid::from_u32(pid))) else {
+                    return self.note("Процесс уже закрылся", false);
+                };
+                let name = p.name().to_string_lossy().to_string();
+                // Номер мог достаться другому процессу, пока человек думал.
+                if p.start_time() != started || sys::process_is_vital(&name) {
+                    return self.note(format!("{name} завершать нельзя"), true);
+                }
+                let ok = p.kill();
+                self.note(if ok { format!("{name} завершён") } else { format!("Windows не дала завершить {name}") }, !ok);
+            }
+            Cmd::Calibrate(fan) => {
+                // Помпу останавливать нельзя даже на секунды.
+                if self.e.lock().cfg.fans.get(&fan).is_none_or(|f| f.place == Place::Pump) {
+                    return self.note("Помпу не настраиваем: ей нельзя останавливаться", true);
+                }
+                self.calib = Some(Calib { fan, step: 0, since: Instant::now(), rpm: vec![] });
+            }
+            Cmd::CancelCalibration => self.calib = None,
+            Cmd::RestartSensors => {
+                self.sent.clear();
+                self.hw.restart();
+            }
+            Cmd::Log(on) => self.set_log(on),
+            Cmd::Stop(_) => unreachable!(),
+        }
+    }
+
+    fn set_log(&mut self, on: bool) {
+        use std::io::Write;
+        self.log = None;
+        if on {
+            let dir = Config::dir().join("logs");
+            let path = dir.join(format!("{}.csv", sys::stamp().replace(':', "-")));
+            let made = std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::create(&path));
+            match made.and_then(|mut f| {
+                // BOM, чтобы Excel прочитал кириллицу.
+                writeln!(f, "\u{feff}Время;Процессор °C;Видеокарта °C;Процессор %;Видеокарта %;Вентиляторы %").map(|_| f)
+            }) {
+                Ok(f) => self.log = Some(f),
+                Err(e) => self.note(format!("Журнал не создан: {e}"), true),
+            }
+        }
+        self.e.lock().live.logging = self.log.is_some();
+    }
+
+    fn info(&mut self) {
+        if let Some(s) = &mut self.sys {
+            s.refresh_cpu_all();
+            let info = Info {
+                cpu: s.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
+                os: System::long_os_version().unwrap_or_default(),
+                cores: System::physical_core_count().unwrap_or(0),
+                threads: s.cpus().len(),
+            };
+            self.e.lock().live.info = info;
+        }
+    }
+
+    fn system(&mut self) {
+        let rules = !self.e.lock().cfg.app_rules.is_empty();
+        let procs = self.e.want_procs.load(Relaxed);
+        if let Some(s) = &mut self.sys {
+            s.refresh_cpu_all();
+            s.refresh_memory();
+            if (procs || rules) && self.tick % 2 == 0 {
+                let mut kind = ProcessRefreshKind::nothing();
+                if procs {
+                    kind = kind.with_cpu().with_memory().with_disk_usage();
+                }
+                s.refresh_processes_specifics(ProcessesToUpdate::All, true, kind.with_exe(UpdateKind::Never));
+            }
+        }
+        if let Some(n) = &mut self.nets {
+            n.refresh(true);
+        }
+        if self.tick % 15 == 0
+            && let Some(d) = &mut self.disks
+        {
+            d.refresh(true);
+        }
+
+        let mut g = self.e.lock();
+        let live = &mut g.live;
+        live.uptime = System::uptime().unwrap_or(0);
+        if let Some(s) = &self.sys {
+            live.cores = s.cpus().iter().map(|c| c.usage()).collect();
+            live.mhz = s.cpus().iter().map(|c| c.frequency()).max().unwrap_or(0);
+            live.mem = (s.used_memory(), s.total_memory().max(1));
+            if live.frame.cpu_load().is_none() {
+                live.inputs.cpu_load = s.global_cpu_usage();
+            }
+            if procs {
+                let n = s.cpus().len().max(1) as f32;
+                let list = s.processes().values().filter(|p| p.thread_kind().is_none()).map(|p| Proc {
+                    pid: p.pid().as_u32(),
+                    started: p.start_time(),
+                    name: p.name().to_string_lossy().into(),
+                    cpu: p.cpu_usage() / n,
+                    mem: p.memory(),
+                    disk: (p.disk_usage().read_bytes + p.disk_usage().written_bytes) / 2,
+                });
+                live.procs = Arc::new(list.collect());
+            }
+        }
+        if let Some(n) = &self.nets {
+            live.nics = n
+                .iter()
+                .filter(|(name, d)| d.total_received() > 0 && !name.to_string_lossy().to_lowercase().contains("loopback") && *name != "lo")
+                .map(|(name, d)| Nic {
+                    name: name.to_string_lossy().into(),
+                    ip: d.ip_networks().iter().map(|i| i.addr).find(|a| a.is_ipv4()).map(|a| a.to_string()).unwrap_or_default(),
+                    down: d.received(),
+                    up: d.transmitted(),
+                    total_down: d.total_received(),
+                    total_up: d.total_transmitted(),
+                })
+                .collect();
+            live.nics.sort_by_key(|n| std::cmp::Reverse(n.total_down));
+        }
+        if let Some(d) = &self.disks {
+            live.volumes = d
+                .iter()
+                .filter(|d| d.total_space() > 0)
+                .map(|d| Volume {
+                    mount: d.mount_point().display().to_string(),
+                    name: d.name().to_string_lossy().into(),
+                    free: d.available_space(),
+                    total: d.total_space(),
+                })
+                .collect();
+        }
+    }
+
+    /// Кто сейчас главный: запущенная программа, потом ночь, потом выбор человека.
+    fn choose_preset(&self, cfg: &Config) -> (String, Option<String>) {
+        if let Some(s) = &self.sys {
+            for r in &cfg.app_rules {
+                if cfg.preset(&r.preset).is_some()
+                    && !r.exe.is_empty()
+                    && s.processes().values().any(|p| p.name().to_string_lossy().eq_ignore_ascii_case(&r.exe))
+                {
+                    return (r.preset.clone(), Some(format!("запущен {}", r.exe)));
+                }
+            }
+        }
+        let n = &cfg.night;
+        if n.on && n.covers(sys::minute_of_day()) && cfg.preset(&n.preset).is_some() {
+            return (n.preset.clone(), Some("ночное время".into()));
+        }
+        (cfg.active.clone(), None)
+    }
+
+    fn hardware(&mut self, dt: f32) {
+        let fresh = self.hw.poll();
+        let link = self.hw.link();
+        let got = fresh.is_some();
+        if got {
+            self.last_frame = Some(Instant::now());
+        }
+        let stale = self.last_frame.is_none_or(|t| t.elapsed() > Duration::from_secs(8));
+
+        let cfg = {
+            let mut g = self.e.lock();
+            g.live.link = link.clone();
+            if let Some(f) = fresh {
+                for c in &f.controls {
+                    g.cfg.meet(c);
+                }
+                g.live.inputs.cpu = f.cpu_temp();
+                g.live.inputs.gpu = f.gpu_temp();
+                g.live.inputs.cpu_w = f.cpu_power();
+                g.live.inputs.gpu_w = f.gpu_power();
+                if let Some(l) = f.cpu_load() {
+                    g.live.inputs.cpu_load = l;
+                }
+                g.live.inputs.gpu_load = f.gpu_load().unwrap_or(0.0);
+                g.live.frame = f;
+            } else if stale {
+                g.live.inputs.cpu = None;
+                g.live.inputs.gpu = None;
+            }
+            g.cfg.clone()
+        };
+        if link != Link::Ok {
+            // Новый помощник начнёт с чистого листа: BIOS управляет всем.
+            self.sent.clear();
+        }
+
+        let (id, reason) = self.choose_preset(&cfg);
+        let Some(preset) = cfg.preset(&id) else { return };
+        if self.persist && preset.power_plan != self.plan {
+            if let Some(p) = &preset.power_plan
+                && let Err(e) = sys::set_plan(p)
+            {
+                self.note(format!("План питания: {e}"), true);
+            }
+            self.plan = preset.power_plan.clone();
+        }
+
+        let (frame, inputs) = {
+            let g = self.e.lock();
+            (g.live.frame.clone(), g.live.inputs)
+        };
+        let calib = self.calibrate(&frame, &inputs, cfg.critical);
+        if self.running_preset != id {
+            // У нового пресета своя цель и своя память, старые накопления только помешают.
+            self.fans.clear();
+            self.running_preset = id.clone();
+        }
+        let mut critical = false;
+        let mut why = HashMap::new();
+        let mut stalled = vec![];
+        let mut smart = preset.smart;
+        let mut scratch = Learned::default();
+        let helping = self.stall.values().any(|s| *s > STALL_AFTER);
+        if helping {
+            // Один вентилятор встал: остальные забирают его работу.
+            smart.target -= 4.0;
+        }
+        if got || stale {
+            for c in &frame.controls {
+                let Some(fan) = cfg.fans.get(&c.id) else { continue };
+                let st = self.fans.entry(c.id.clone()).or_default();
+                let mode = if stale { &Mode::Bios } else { preset.mode(&c.id) };
+                // Пока помогаем вставшему соседу, условия ненормальные: такому не учимся.
+                let mem = if helping { &mut scratch } else { self.memory.entry(format!("{id}|{}", c.id)).or_default() };
+                let mut want = st.step(mode, mem, &Ctx { smart: &smart, fan, inp: &inputs, frame: &frame, critical: cfg.critical, dt });
+                critical |= st.panicking();
+                why.insert(c.id.clone(), (st.why, mem.known()));
+
+                let should_spin = want.is_some_and(|w| w >= (fan.min + 5.0).max(35.0)) && fan.seen && !c.is_gpu() && calib.is_none();
+                let t = self.stall.entry(c.id.clone()).or_default();
+                *t = if should_spin && c.rpm == Some(0.0) { *t + dt } else { 0.0 };
+                if *t > STALL_AFTER {
+                    stalled.push(c.id.clone());
+                    // Раз в полминуты пробуем столкнуть полным напряжением.
+                    if *t % 30.0 < 4.0 {
+                        want = Some(100.0);
+                    }
+                }
+                if let Some((id, pct)) = &calib
+                    && *id == c.id
+                {
+                    want = Some(*pct);
+                }
+                let prev = self.sent.get(&c.id).copied().unwrap_or(None);
+                let changed = match (prev, want) {
+                    (Some(a), Some(b)) => (a - b).abs() >= 0.5,
+                    (a, b) => a.is_some() != b.is_some(),
+                };
+                // Раз в 10 секунд повторяем: после сна плата забывает указания.
+                if changed || (want.is_some() && self.tick % 10 == 0) {
+                    self.hw.set(&c.id, want);
+                    self.sent.insert(c.id.clone(), want);
+                }
+            }
+        }
+
+        let spinning: Vec<f32> = frame.controls.iter().filter(|c| cfg.fans.get(&c.id).is_some_and(|f| f.seen)).filter_map(|c| c.value).collect();
+        let sample = Sample { cpu: inputs.cpu, gpu: inputs.gpu, fans: spinning.iter().sum::<f32>() / spinning.len().max(1) as f32,
+            watts: inputs.cpu_w.zip(inputs.gpu_w).map(|(a, b)| a + b).or(inputs.cpu_w).or(inputs.gpu_w),
+        };
+        if let Some(f) = &mut self.log {
+            use std::io::Write;
+            let t = |v: Option<f32>| v.map(|v| format!("{v:.1}").replace('.', ",")).unwrap_or_default();
+            let line = [sys::stamp(), t(sample.cpu), t(sample.gpu), t(Some(inputs.cpu_load)), t(Some(inputs.gpu_load)), t(Some(sample.fans))];
+            let _ = writeln!(f, "{}", line.join(";"));
+        }
+        let mut g = self.e.lock();
+        let live = &mut g.live;
+        live.preset = id;
+        live.reason = reason;
+        live.critical = critical;
+        if got || stale {
+            live.why = why;
+            live.stalled = stalled;
+        }
+        live.sampled = Instant::now();
+        live.calibration = self.calib.as_ref().map(|c| Calibration { fan: c.fan.clone(), progress: c.step as f32 / CALIB_STEPS.len() as f32 });
+        live.history.push_back(sample);
+        while live.history.len() > HISTORY {
+            live.history.pop_front();
+        }
+    }
+
+    /// Сбрасывает обороты ступенями и запоминает, где вентилятор ещё крутится.
+    fn calibrate(&mut self, frame: &Frame, inp: &Inputs, critical: f32) -> Option<(String, f32)> {
+        let c = self.calib.as_mut()?;
+        let hot = inp.cpu.into_iter().chain(inp.gpu).any(|t| t > critical - 12.0);
+        let ctl = frame.controls.iter().find(|x| x.id == c.fan);
+        if hot || ctl.is_none() {
+            self.calib = None;
+            self.note(if hot { "Настройка прервана: железо слишком горячее" } else { "Вентилятор пропал, настройка прервана" }, true);
+            return None;
+        }
+        if c.since.elapsed() >= CALIB_WAIT {
+            c.rpm.push((CALIB_STEPS[c.step], ctl.and_then(|x| x.rpm).unwrap_or(0.0)));
+            c.step += 1;
+            c.since = Instant::now();
+        }
+        if c.step < CALIB_STEPS.len() {
+            return Some((c.fan.clone(), CALIB_STEPS[c.step]));
+        }
+        let done = self.calib.take()?;
+        let top = done.rpm[0].1;
+        if top < 100.0 {
+            self.note("Обороты не читаются: проверьте, подключён ли вентилятор", true);
+            return None;
+        }
+        // Наименьшая ступень, выше которой вентилятор ни разу не остановился, плюс запас на пуск.
+        let low = done.rpm.iter().take_while(|(_, r)| *r > 100.0).last().map_or(100.0, |x| x.0);
+        let min = if low == 0.0 { 0.0 } else { (low + 4.0).min(100.0) };
+        let mut g = self.e.lock();
+        if let Some(f) = g.cfg.fans.get_mut(&done.fan) {
+            f.min = if f.place == Place::Pump { min.max(60.0) } else { min };
+            f.max_rpm = Some(top);
+            f.seen = true;
+            let text = format!("{}: крутится от {:.0}%, на полном ходу {:.0} об/мин", f.label, min, top);
+            g.note = Some((text, false));
+        }
+        None
+    }
+
+    fn save_memory(&mut self) {
+        if self.persist && self.memory != self.memory_saved {
+            let path = Config::dir().join("learned.json");
+            if serde_json::to_vec(&self.memory).is_ok_and(|b| std::fs::write(path, b).is_ok()) {
+                self.memory_saved = self.memory.clone();
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        let cfg = self.e.lock().cfg.clone();
+        if self.persist && cfg != self.saved {
+            match cfg.save() {
+                Ok(()) => self.saved = cfg,
+                Err(e) if self.tick % 30 == 0 => self.note(format!("Настройки не сохранились: {e}"), true),
+                Err(_) => {}
+            }
+        }
+    }
+}
