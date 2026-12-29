@@ -695,7 +695,7 @@ impl App {
     }
 
     /// Монитор может принять частоту и показать чёрный экран, поэтому без ответа за 15 секунд возвращаем прежнюю.
-    fn try_rate(&mut self, ctx: &Context, was: u32, hz: u32) {
+    pub(super) fn try_rate(&mut self, ctx: &Context, was: u32, hz: u32) {
         if self.act.busy() {
             return;
         }
@@ -714,7 +714,7 @@ impl App {
         });
     }
 
-    fn rate_question(&mut self, ctx: &Context) {
+    pub(super) fn rate_question(&mut self, ctx: &Context) {
         let Some((hz, until, answer)) = &self.pages.hz else { return };
         if !self.act.busy() {
             self.pages.hz = None;

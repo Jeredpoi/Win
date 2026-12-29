@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::{Arc, Mutex};
 use crate::sys::energy::{self, Eco, EcoMode, Gpu, Timer};
 use crate::usage::{Day, day_month};
 use crate::wall::{self, Point, Progress};
@@ -18,6 +19,8 @@ pub struct State {
     meter_text: String,
     /// Подсказка, кто ест больше всех. Меняем не чаще раза в 10 секунд, чтобы её успели прочитать.
     tip: Option<(String, Instant)>,
+    /// Замер ватт видеокарты на разных частотах экрана: частота до замера и что намерили.
+    hz: Option<(u32, Arc<Mutex<Vec<(u32, f32)>>>)>,
 }
 
 impl State {
@@ -183,6 +186,23 @@ fn advice(watts: [f32; 2], load: [f32; 2], top: Option<(&str, f32)>, screen_neve
     }
 }
 
+/// Какие частоты сравнить: нынешнюю, около 120, около 60 и самую высокую. Больше четырёх ждать долго.
+fn hz_list(now: u32, all: &[u32]) -> Vec<u32> {
+    let near = |x: u32| all.iter().copied().filter(|h| h.abs_diff(x) <= 5).min_by_key(|h| h.abs_diff(x));
+    let mut v: Vec<u32> = [Some(now), all.iter().copied().max(), near(120), near(60)].into_iter().flatten().collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Самая высокая частота, которая заметно экономнее нынешней: терять плавность зря незачем.
+fn hz_advice(now: u32, v: &[(u32, f32)]) -> Option<(u32, f32)> {
+    let mine = v.iter().find(|x| x.0 == now)?.1;
+    let least = v.iter().map(|x| x.1).fold(f32::MAX, f32::min);
+    let best = v.iter().filter(|x| x.1 <= least + 3.0).max_by_key(|x| x.0)?;
+    (mine - best.1 >= 5.0 && best.0 != now).then(|| (best.0, mine - best.1))
+}
+
 /// Сравнение спокойных минут. Цифры только измеренные.
 fn compared(off: f64, on: f64) -> String {
     let saved = off - on;
@@ -206,8 +226,81 @@ impl App {
         self.energy_outlet(ui);
         self.energy_mode(ui);
         self.energy_history(ui);
+        self.energy_hz(ui);
+        self.rate_question(ui.ctx());
         self.energy_timers(ui);
         self.energy_apps(ui);
+    }
+
+    /// На высокой частоте экрана карта иногда не засыпает. Угадать нельзя, поэтому меряем.
+    fn energy_hz(&mut self, ui: &mut Ui) {
+        let busy = self.act.busy();
+        let got = self.energy.hz.as_ref().map(|(was, v)| (*was, v.lock().unwrap().clone()));
+        section(ui, "Частота экрана и видеокарта");
+        let note = match &got {
+            Some((_, v)) if busy => format!("Меряю, готово частот: {}. Не трогайте ПК, экран будет мигать", v.len()),
+            _ => "Иногда из-за высокой частоты карта и без дела берёт лишние десятки ватт. Закройте игры и видео: «Тяга» переберёт частоты, измерит и вернёт вашу. Около минуты".into(),
+        };
+        setting(ui, "Измерить у себя", &note, |ui| {
+            if ui.add_enabled(!busy, Button::new("Измерить")).clicked() {
+                self.start_hz(ui.ctx());
+            }
+        });
+        let Some((was, v)) = got.filter(|g| !busy && g.1.len() > 1) else { return };
+        let p = pal(ui);
+        for (hz, w) in &v {
+            let mine = if *hz == was { ", сейчас" } else { "" };
+            ui.label(RichText::new(format!("{hz} Гц{mine}: {w:.0} Вт")).font(if *hz == was { bold(16.0) } else { text(16.0) }).color(p.ink));
+        }
+        match hz_advice(was, &v) {
+            Some((hz, less)) => {
+                hint(ui, format!("На {hz} Гц карта без дела берёт на {less:.0} Вт меньше."));
+                if ui.button(format!("Поставить {hz} Гц")).clicked() {
+                    self.energy.hz = None;
+                    self.try_rate(ui.ctx(), was, hz);
+                }
+            }
+            None => drop(hint(ui, "Разницы почти нет, частоту менять незачем.")),
+        }
+    }
+
+    fn start_hz(&mut self, ctx: &Context) {
+        let (was, all) = sys::refresh_rates();
+        let list = hz_list(was, &all);
+        if list.len() < 2 {
+            return self.say("У экрана только одна частота, сравнивать не с чем", false);
+        }
+        let out = Arc::new(Mutex::new(vec![]));
+        self.energy.hz = Some((was, out.clone()));
+        let (engine, demo, ctx2) = (self.engine.clone(), self.demo, ctx.clone());
+        self.act(ctx, "Замер частот готов", move || {
+            /// Что бы ни случилось, частота возвращается.
+            struct Back(u32);
+            impl Drop for Back {
+                fn drop(&mut self) {
+                    let _ = sys::set_refresh_rate(self.0, false);
+                }
+            }
+            let _back = Back(was);
+            for hz in list {
+                sys::set_refresh_rate(hz, false)?;
+                // Карте нужно время, чтобы уснуть на новой частоте.
+                std::thread::sleep(Duration::from_secs(if demo { 1 } else { 12 }));
+                let (mut sum, mut load, n) = (0.0, 0.0, 6);
+                for _ in 0..n {
+                    std::thread::sleep(Duration::from_millis(if demo { 50 } else { 1000 }));
+                    let i = engine.lock().live.inputs;
+                    sum += if demo { 14.0 + (hz as f32 - 60.0) * 0.2 } else { i.gpu_w.ok_or("Датчик не показывает мощность видеокарты")? } / n as f32;
+                    load += i.gpu_load / n as f32;
+                }
+                if load > 25.0 && !demo {
+                    return Err("Видеокарта занята, замер неверен. Закройте игры и видео и повторите".into());
+                }
+                out.lock().unwrap().push((hz, sum));
+                ctx2.request_repaint();
+            }
+            Ok(())
+        });
     }
 
     /// Сглаживает показания и раз в 10 секунд обновляет подсказку.
@@ -581,5 +674,13 @@ mod tests {
         assert_eq!(rub(1840.0, 6.0), "11,0\u{a0}руб.");
         assert_eq!((nice(1.3), nice(0.05), nice(7.0)), (2.0, 0.06, 8.0));
         assert_eq!((after(0), after(600), after(3600), after(5400)), ("Никогда".into(), "Через 10 мин".into(), "Через 1 ч".into(), "Через 1 ч 30 мин".into()));
+    }
+
+    #[test]
+    fn hz_picks_the_fastest_cheap_rate() {
+        assert_eq!(hz_list(165, &[59, 60, 100, 119, 120, 144, 165]), [60, 120, 165]);
+        assert_eq!(hz_advice(165, &[(60, 12.0), (120, 14.0), (165, 36.0)]), Some((120, 22.0)));
+        assert_eq!(hz_advice(165, &[(60, 12.0), (165, 15.0)]), None);
+        assert_eq!(hz_advice(60, &[(60, 12.0), (165, 11.0)]), None);
     }
 }

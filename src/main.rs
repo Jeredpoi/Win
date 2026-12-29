@@ -1,14 +1,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod beat;
 mod config;
 mod control;
 mod engine;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod health;
 mod hw;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sys;
 #[cfg(windows)]
 mod tray;
+mod trial;
 mod ui;
 mod usage;
 mod wall;

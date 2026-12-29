@@ -2,6 +2,7 @@ use super::*;
 use crate::config::{Curve, Mode, Place, Preset, Source};
 use crate::control::Why;
 use crate::engine::Calibration;
+use crate::health::{DIRTY, Trend};
 use crate::sys::energy::EcoMode;
 
 #[derive(Default)]
@@ -123,6 +124,12 @@ impl App {
     // ---- Что сделать сейчас. Не больше одного дела за раз.
 
     fn todo(&mut self, ui: &mut Ui) {
+        if self.live.trial.is_some() {
+            return block(ui, |ui| self.trial_progress(ui));
+        }
+        if self.live.effects.is_some() {
+            return block(ui, |ui| self.trial_result(ui));
+        }
         // Список проверенных копится, пока идёт проверка, и остаётся с итогом до «Понятно».
         if let Some((_, n)) = self.live.calib_queue {
             self.cooling.check_total = n;
@@ -371,8 +378,99 @@ impl App {
                 }
             });
         }
+        if self.case_fans() > 0 {
+            fold(ui, "trial", "Какой вентилятор помогает", "", |ui| {
+                hint(ui, "«Тяга» под нагрузкой разгонит корпусные по одному и покажет, сколько градусов снимает каждый. Включите игру, стойте на одном месте или запустите тест.");
+                let n = self.case_fans();
+                hint(ui, format!("Займёт {} мин. Если станет слишком горячо, замер прервётся сам.", (n * 2 + 1) * 2));
+                if ui.add_enabled(self.live.calibration.is_none() && self.live.trial.is_none(), Button::new("Начать замер")).clicked() {
+                    self.engine.send(Cmd::Trial);
+                }
+            });
+        }
+        self.health(ui);
         self.preset_tools(ui, pi);
         self.empty_headers(ui);
+    }
+
+    fn case_fans(&self) -> usize {
+        let case = |id: &str| self.cfg.fans.get(id).is_some_and(|f| f.seen && !matches!(f.place, Place::Cpu | Place::Pump | Place::Gpu));
+        self.live.frame.controls.iter().filter(|c| case(&c.id)).count()
+    }
+
+    fn trial_progress(&mut self, ui: &mut Ui) {
+        let Some((i, n, left)) = self.live.trial else { return };
+        ui.label(RichText::new(format!("Замеряю пользу: {i} из {n}")).font(bold(17.0)));
+        let all = (n * 2 + 1) as f32 * crate::trial::PHASE;
+        check_meter(ui, 1.0 - left / all);
+        hint(ui, format!("Осталось {} мин. Держите нагрузку ровной: оставайтесь в игре на одном месте.", (left / 60.0).ceil()));
+        if ui.button("Остановить замер").clicked() {
+            self.engine.send(Cmd::CancelTrial);
+        }
+    }
+
+    fn trial_result(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
+        let list = self.live.effects.clone().unwrap_or_default();
+        ui.label(RichText::new("Сколько снимает каждый").font(bold(17.0)));
+        for e in &list {
+            let name = self.cfg.fans.get(&e.fan).map_or(e.fan.as_str(), |f| &f.label);
+            ui.label(RichText::new(name).font(bold(15.0)));
+            // Говорим только о том, что изменилось.
+            let one = |s: &str, v: Option<f32>| v.filter(|v| *v <= -0.8).map(|v| format!("{s} холоднее на {:.0}°", -v));
+            let mut line: Vec<String> = one("процессор", e.cpu).into_iter().chain(one("видеокарта", e.gpu)).collect();
+            if line.is_empty() {
+                line.push("почти не помогает".into());
+            }
+            ui.add(Label::new(RichText::new(line.join(", ")).size(15.0).color(if e.best() <= -0.8 { p.ink } else { p.muted })).wrap());
+        }
+        hint(ui, "Разница между 35% и 85% оборотов. Можно сразу поставить прибавку тем, кто помогает, и убавить тех, кто только шумит.");
+        match pair(ui, "Настроить", "Закрыть") {
+            Some(true) => {
+                for e in &list {
+                    if let Some(f) = self.cfg.fans.get_mut(&e.fan) {
+                        f.trim = e.trim();
+                    }
+                }
+                self.say("Прибавки поставлены, их видно у каждого вентилятора", false);
+                self.engine.send(Cmd::ForgetEffects);
+            }
+            Some(false) => self.engine.send(Cmd::ForgetEffects),
+            None => {}
+        }
+    }
+
+    /// Не запылился ли ПК: сравнение с первой неделей при тех же ваттах и оборотах.
+    fn health(&mut self, ui: &mut Ui) {
+        let [cpu, gpu] = self.live.health;
+        let dirty = |t: Option<Trend>| t.is_some_and(|t| t.delta >= DIRTY);
+        let brief = match (cpu, gpu) {
+            (None, None) => "собираю данные",
+            _ if dirty(cpu) || dirty(gpu) => "пора почистить",
+            _ => "в порядке",
+        };
+        fold(ui, "health", "Пыль и термопаста", brief, |ui| {
+            for (name, t) in [("Процессор", cpu), ("Видеокарта", gpu)] {
+                let s = match t {
+                    None => "пока мало данных".into(),
+                    Some(t) if t.delta >= 1.5 => format!("теплее на {:.0}° за {} нед.", t.delta, t.weeks),
+                    Some(t) if t.delta <= -1.5 => format!("холоднее на {:.0}° за {} нед.", -t.delta, t.weeks),
+                    Some(t) => format!("без изменений за {} нед.", t.weeks),
+                };
+                ui.label(format!("{name}: {s}"));
+            }
+            hint(ui, match (dirty(cpu), dirty(gpu)) {
+                (true, true) => "Греется всё сразу. Обычно это пыль в фильтрах и радиаторах. Или в комнате стало заметно жарче.",
+                (true, false) => "Греется только процессор. Почистите его радиатор, а если не поможет, замените термопасту.",
+                (false, true) => "Греется только видеокарта. Почистите её радиатор и вентиляторы.",
+                _ if cpu.is_none() && gpu.is_none() => "«Тяга» сравнивает температуру при одинаковых ваттах и оборотах. Первый ответ будет через две-три недели.",
+                _ => "Сравнение с первой неделей при одинаковых ваттах и оборотах. Пара градусов бывает от погоды в комнате.",
+            });
+            if ui.button("Я почистил ПК").on_hover_text("Начать сравнение заново").clicked() {
+                self.engine.send(Cmd::Cleaned);
+                self.say("Начинаю сравнивать заново", false);
+            }
+        });
     }
 
     /// Имя и почему скорость такая.
