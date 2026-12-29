@@ -56,7 +56,8 @@ fn mount(place: Place, i: usize, n: usize, water: bool) -> Rotor {
     let (left, up) = (v(-1.0, 0.0, 0.0), v(0.0, -1.0, 0.0));
     match place {
         Place::Front => {
-            let (c, h) = at(v(487.0, 2.0, 98.0), v(487.0, 353.0, 98.0), 140.0);
+            // Один или два спереди обычно большие, на всю высоту.
+            let (c, h) = at(v(487.0, 2.0, 98.0), v(487.0, 353.0, 98.0), if n < 3 { 180.0 } else { 140.0 });
             Rotor::new(c, left, h, Kind::Case)
         }
         Place::Rear => {
@@ -108,9 +109,9 @@ impl CaseView {
 
         // Передние мимо платы: их видит только человек, поэтому крутим с обычной скоростью.
         let mut cards = cfg.fans.clone();
-        let ghosts: Vec<Control> = (0..cfg.front_free.min(3)).map(|i| Control { id: format!("{FREE}{i}"), ..Default::default() }).collect();
+        let ghosts: Vec<Control> = (0..cfg.hidden_front()).map(|i| Control { id: format!("{FREE}{i}"), ..Default::default() }).collect();
         for c in &ghosts {
-            let label = "Передний, питается мимо платы".into();
+            let label = "Передний. Плата не видит его обороты.\nСколько их на самом деле, можно указать справа, в «Схема ПК»".into();
             cards.insert(c.id.clone(), Fan { label, place: Place::Front, min: 0.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: true, count: 1 });
         }
         let cards = &cards;

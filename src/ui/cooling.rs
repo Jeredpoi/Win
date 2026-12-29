@@ -7,8 +7,8 @@ use crate::sys::energy::EcoMode;
 
 #[derive(Default)]
 pub struct State {
-    /// Передние нашлись, осталось узнать, сколько их. Внутри разъём, если он есть.
-    front: Option<Option<String>>,
+    /// Ищем разъём передних вентиляторов.
+    finding: bool,
     case: case::CaseView,
     selected: Option<String>,
     rename: Option<String>,
@@ -166,17 +166,6 @@ impl App {
         if fresh("autostart") && self.pages.autostart(ui.ctx()) == Some(false) {
             return block(ui, |ui| self.offer_autostart(ui));
         }
-        let card = self.card_channels();
-        if fresh("card") && !card.is_empty() {
-            return block(ui, |ui| self.ask_card(ui, &card));
-        }
-        let front = self.cfg.front_free > 0 || self.cfg.fans.values().any(|f| f.seen && f.place == Place::Front);
-        if let Some(who) = self.cooling.front.clone() {
-            return block(ui, |ui| self.ask_front(ui, who));
-        }
-        if fresh("front") && !front {
-            return block(ui, |ui| self.find_front(ui));
-        }
         if fresh("check") && self.to_check().iter().any(|id| self.cfg.fans[id].max_rpm.is_none()) {
             block(ui, |ui| {
                 ui.label(RichText::new("Проверить вентиляторы?").font(bold(17.0)));
@@ -260,42 +249,48 @@ impl App {
         }
     }
 
-    /// Каналы вентиляторов видеокарты.
-    fn card_channels(&self) -> Vec<String> {
-        let ok = |id: &str| self.cfg.fans.get(id).is_some_and(|f| f.seen && f.place == Place::Gpu);
+    /// Подключённые вентиляторы одного места.
+    fn at_place(&self, place: Place) -> Vec<String> {
+        let ok = |id: &str| self.cfg.fans.get(id).is_some_and(|f| f.seen && f.place == place);
         self.live.frame.controls.iter().filter(|c| ok(&c.id)).map(|c| c.id.clone()).collect()
     }
 
-    fn ask_card(&mut self, ui: &mut Ui, ids: &[String]) {
-        ui.label(RichText::new("Сколько вентиляторов на видеокарте?").font(bold(17.0)));
-        hint(ui, match ids.len() {
-            1 => "Датчик скорости у карты один на всех, поэтому посчитать их «Тяга» не может.".to_string(),
-            n => format!("Датчиков скорости у карты {n}, но на трёхвентиляторных два крайних часто сидят на одном. Нужно только для схемы."),
-        });
-        ui.horizontal(|ui| {
-            for n in 1..=3 {
-                if ui.add_enabled(n >= ids.len(), Button::new(n.to_string()).min_size(vec2(48.0, 32.0))).clicked() {
-                    self.cfg.set_card_fans(ids, n);
-                    self.cfg.skipped.push("card".into());
-                }
+    /// Сколько вентиляторов стоит на самом деле. Схема меняется сразу.
+    fn layout(&mut self, ui: &mut Ui) {
+        let (front, card) = (self.at_place(Place::Front), self.at_place(Place::Gpu));
+        let sum = |app: &Self, ids: &[String]| ids.iter().map(|id| app.cfg.fans[id].count()).sum::<usize>();
+        caption(ui, "Спереди в корпусе");
+        let mut n = if front.is_empty() { self.cfg.hidden_front() } else { sum(self, &front) };
+        if segmented(ui, "layout-front", &mut n, &[(0, "Нет"), (1, "1"), (2, "2"), (3, "3")], 15.0) {
+            if front.is_empty() {
+                self.cfg.front = Some(n as u8);
             }
-        });
+            self.cfg.share_fans(&front, n);
+        }
+        if !card.is_empty() {
+            caption(ui, "На видеокарте");
+            let mut n = sum(self, &card);
+            if segmented(ui, "layout-card", &mut n, &[(1, "1"), (2, "2"), (3, "3")], 15.0) {
+                self.cfg.share_fans(&card, n);
+            }
+        }
     }
 
     /// Передние часто сидят на разветвителе без датчика, и плата считает разъём пустым.
     fn find_front(&mut self, ui: &mut Ui) {
         let p = pal(ui);
-        ui.label(RichText::new("Есть вентиляторы спереди?").font(bold(17.0)));
-        hint(ui, "Если они на разветвителе, плата может их не видеть. Пробуйте разъёмы по очереди: вентиляторы 4 секунды крутятся быстро, потом 4 медленно.");
+        caption(ui, "К какому разъёму подключены передние");
+        hint(ui, "Плата их не видит, так бывает с разветвителем. Пробуйте разъёмы по очереди: вентиляторы 4 секунды крутятся быстро, потом 4 медленно.");
         let ok = |id: &str| self.cfg.fans.get(id).is_some_and(|f| !matches!(f.place, Place::Cpu | Place::Pump | Place::Gpu));
         let list: Vec<_> = self.live.frame.controls.iter().filter(|c| ok(&c.id)).cloned().collect();
+        let n = self.cfg.hidden_front() as u8;
         for c in list {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Это они").clicked() {
                     let f = self.cfg.fans.get_mut(&c.id).unwrap();
                     f.blind = !f.seen;
-                    (f.seen, f.place) = (true, Place::Front);
-                    self.cooling.front = Some(Some(c.id.clone()));
+                    (f.seen, f.place, f.count) = (true, Place::Front, n.max(1));
+                    self.cooling.finding = false;
                     self.cooling.selected = Some(c.id.clone());
                 }
                 let on = self.live.spinning.as_deref() == Some(&c.id);
@@ -307,31 +302,9 @@ impl App {
                 cell(ui, r, &c.name, if on { bold(15.0) } else { text(15.0) }, p.ink, Align::Min);
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Ни один не отозвался").on_hover_text("Они питаются мимо платы. «Тяга» нарисует их, но управлять не сможет").clicked() {
-                self.cooling.front = Some(None);
-            }
-            if ui.button("Спереди пусто").clicked() {
-                self.cfg.skipped.push("front".into());
-            }
-        });
-    }
-
-    /// Сколько передних на найденном разъёме. Без разъёма они питаются мимо платы.
-    fn ask_front(&mut self, ui: &mut Ui, who: Option<String>) {
-        ui.label(RichText::new("Сколько их спереди?").font(bold(17.0)));
-        hint(ui, if who.is_some() { "Все они теперь под управлением «Тяги»." } else { "Они питаются мимо платы: «Тяга» нарисует их, но управлять ими не сможет." });
-        ui.horizontal(|ui| {
-            for n in 1..=3u8 {
-                if ui.add(Button::new(n.to_string()).min_size(vec2(48.0, 32.0))).clicked() {
-                    match who.as_ref().and_then(|id| self.cfg.fans.get_mut(id)) {
-                        Some(f) => f.count = n,
-                        None => self.cfg.front_free = n,
-                    }
-                    self.cooling.front = None;
-                }
-            }
-        });
+        if ui.button("Ни один не отозвался").on_hover_text("Значит, они питаются мимо платы. На схеме останутся, но управлять ими нельзя").clicked() {
+            self.cooling.finding = false;
+        }
     }
 
     /// Плата не сказала, где кулер процессора: помогаем найти его на слух.
@@ -466,6 +439,21 @@ impl App {
                 }
             });
         }
+        fold(ui, "layout", "Схема ПК", "", |ui| {
+            hint(ui, "«Тяга» прикинула сама. Если у вас не так, поправьте.");
+            self.layout(ui);
+            if self.cfg.hidden_front() == 0 {
+                return;
+            }
+            if self.cooling.finding {
+                ui.add_space(4.0);
+                return self.find_front(ui);
+            }
+            hint(ui, "Обороты передних плата не видит. Если они на одном из её разъёмов, «Тяга» уже крутит их вместе с остальными корпусными.");
+            if ui.button("Найти их разъём").on_hover_text("Чтобы видеть проценты и настраивать отдельно").clicked() {
+                self.cooling.finding = true;
+            }
+        });
         if self.case_fans() > 0 {
             fold(ui, "trial", "Какой вентилятор помогает", "", |ui| {
                 hint(ui, "«Тяга» под нагрузкой разгонит корпусные по одному и покажет, сколько градусов снимает каждый. Включите игру, стойте на одном месте или запустите тест.");
@@ -796,16 +784,11 @@ impl App {
 
     fn empty_headers(&mut self, ui: &mut Ui) {
         let empty: Vec<_> = self.live.frame.controls.iter().filter(|c| self.cfg.fans.get(&c.id).is_some_and(|f| !f.seen)).cloned().collect();
-        let front = self.cfg.fans.values().any(|f| f.seen && f.place == Place::Front);
-        if empty.is_empty() && front {
+        if empty.is_empty() {
             return;
         }
         fold(ui, "empty", "Свободные разъёмы", &empty.len().to_string(), |ui| {
             hint(ui, "Разъёмы на плате, к которым, похоже, ничего не подключено. Если вентилятор там есть, а на схеме его нет, нажмите на разъём.");
-            if !front {
-                caption(ui, "Передние, которые крутятся мимо платы");
-                segmented(ui, "front-free", &mut self.cfg.front_free, &[(0, "Нет"), (1, "1"), (2, "2"), (3, "3")], 15.0);
-            }
             ui.horizontal_wrapped(|ui| {
                 for c in empty {
                     if ui.selectable_label(self.cooling.selected.as_deref() == Some(&c.id), &c.name).clicked() {

@@ -250,7 +250,8 @@ pub struct Config {
     /// Человек ответил, что кулера процессора среди вентиляторов нет.
     pub no_cpu_fan: bool,
     /// Передние вентиляторы, которые питаются мимо платы: только рисуем.
-    pub front_free: u8,
+    /// Пусто: человек не сказал, рисуем догадку.
+    pub front: Option<u8>,
     /// Подсказки первого запуска, на которые человек ответил «не надо».
     pub skipped: Vec<String>,
     pub eco: EcoMode,
@@ -280,7 +281,7 @@ impl Default for Config {
             app_rules: vec![],
             night: Night::default(),
             no_cpu_fan: false,
-            front_free: 0,
+            front: None,
             skipped: vec![],
             eco: EcoMode::Off,
             eco_custom: Eco::default(),
@@ -331,8 +332,27 @@ impl Config {
         }
     }
 
-    /// На видеокарте `n` вентиляторов, а каналов бывает меньше: крайние обычно сидят на одном.
-    pub fn set_card_fans(&mut self, ids: &[String], n: usize) {
+    /// Сколько передних рисовать, если плата их не видит. В корпусе с башней они почти всегда есть, чаще два больших.
+    pub fn hidden_front(&self) -> usize {
+        let seen = |p: fn(Place) -> bool| self.fans.values().any(|f| f.seen && p(f.place));
+        if seen(|p| p == Place::Front) {
+            return 0;
+        }
+        self.front.map_or(if seen(|p| matches!(p, Place::Cpu | Place::Rear)) { 2 } else { 0 }, |n| n.min(3) as usize)
+    }
+
+    /// Два канала карты на одних процентах идут с разной скоростью: на одном крайние вентиляторы, на другом средний.
+    /// У карт с двумя вентиляторами они одинаковые, и скорость почти совпадает.
+    pub fn guess_card(&mut self, controls: &[Control]) -> bool {
+        let card: Vec<&Control> = controls.iter().filter(|c| self.fans.get(&c.id).is_some_and(|f| f.seen && f.place == Place::Gpu && f.count == 0)).collect();
+        let [a, b] = card[..] else { return false };
+        let pace = |c: &Control| Some(c.rpm.filter(|r| *r > 300.0)? / c.value.filter(|v| *v > 10.0)?);
+        let (Some(x), Some(y)) = (pace(a), pace(b)) else { return false };
+        x.max(y) / x.min(y) > 1.15
+    }
+
+    /// Вентиляторов `n`, а разъёмов бывает меньше: раздаём поровну. У карты лишний достаётся первому каналу, на нём обычно крайние.
+    pub fn share_fans(&mut self, ids: &[String], n: usize) {
         for (i, id) in ids.iter().enumerate() {
             if let Some(f) = self.fans.get_mut(id) {
                 f.count = (n / ids.len() + (i < n % ids.len()) as usize).max(1) as u8;
@@ -492,7 +512,7 @@ impl Config {
                 avoid: None,
                 trim: 0.0,
                 blind: false,
-                count: 1,
+                count: 0,
             },
         );
     }
@@ -503,6 +523,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layout_is_guessed() {
+        let mut c = Config::default();
+        let fan = |id: &str, ty: &str, pct, rpm| Control { id: id.into(), name: id.into(), hw_type: ty.into(), value: Some(pct), rpm: Some(rpm), ..Default::default() };
+        assert_eq!(c.hidden_front(), 0);
+        let card = |c: &mut Config, a, b| {
+            let v = [fan("g1", "GpuNvidia", 30.0, a), fan("g2", "GpuNvidia", 30.0, b)];
+            v.iter().for_each(|x| c.meet(x));
+            c.guess_card(&v)
+        };
+        // Настоящие показания карты с тремя вентиляторами, потом пара одинаковых и стоящая карта.
+        assert!(card(&mut c, 814.0, 1279.0) && !card(&mut c, 1190.0, 1215.0) && !card(&mut c, 0.0, 0.0));
+        c.meet(&fan("Fan #1", "SuperIO", 40.0, 844.0));
+        assert_eq!(c.hidden_front(), 2);
+        c.front = Some(0);
+        assert_eq!(c.hidden_front(), 0);
+        c.front = Some(3);
+        c.fans.get_mut("Fan #1").unwrap().place = Place::Front;
+        assert_eq!(c.hidden_front(), 0);
+    }
+
+    #[test]
     fn card_fans_are_split_between_channels() {
         let mut c = Config::default();
         let ids = ["g1".to_string(), "g2".to_string()];
@@ -510,7 +551,7 @@ mod tests {
             c.meet(&Control { id: id.clone(), name: "GPU Fan".into(), hw_type: "GpuNvidia".into(), ..Default::default() });
         }
         let mut split = |k: usize, n| {
-            c.set_card_fans(&ids[..k], n);
+            c.share_fans(&ids[..k], n);
             [c.fans["g1"].count, c.fans["g2"].count]
         };
         assert_eq!((split(2, 3), split(2, 2), split(2, 1)), ([2, 1], [1, 1], [1, 1]));

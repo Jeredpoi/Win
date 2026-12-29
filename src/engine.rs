@@ -298,6 +298,8 @@ struct Worker {
     calib: Option<Calib>,
     queue: Option<Queue>,
     trial: Option<Trial>,
+    /// Сколько показаний подряд каналы карты идут с разной скоростью.
+    uneven: u32,
     beat: Beat,
     health: Health,
     last_frame: Option<Instant>,
@@ -348,6 +350,7 @@ impl Worker {
             calib: None,
             queue: None,
             trial: None,
+            uneven: 0,
             beat: Beat::default(),
             health: if persist { Health::load() } else { Health::demo(today) },
             last_frame: None,
@@ -618,6 +621,11 @@ impl Worker {
                 let frozen = self.frozen.check(&f, self.since_step + dt);
                 for c in &f.controls {
                     g.cfg.meet(c);
+                }
+                self.uneven = if g.cfg.guess_card(&f.controls) { self.uneven + 1 } else { 0 };
+                if self.uneven >= 15 {
+                    let ids: Vec<String> = f.controls.iter().filter(|c| c.is_gpu()).map(|c| c.id.clone()).collect();
+                    g.cfg.share_fans(&ids, 3);
                 }
                 g.live.inputs.cpu = f.cpu_temp().filter(|_| !frozen);
                 g.live.inputs.gpu = f.gpu_temp();
