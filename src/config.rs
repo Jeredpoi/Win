@@ -230,6 +230,8 @@ pub struct Config {
     pub night: Night,
     /// Человек ответил, что кулера процессора среди вентиляторов нет.
     pub no_cpu_fan: bool,
+    /// Подсказки первого запуска, на которые человек ответил «не надо».
+    pub skipped: Vec<String>,
     pub eco: EcoMode,
     pub eco_custom: Eco,
     /// Программы, которые всегда работают в режиме эффективности.
@@ -252,6 +254,7 @@ impl Default for Config {
             app_rules: vec![],
             night: Night::default(),
             no_cpu_fan: false,
+            skipped: vec![],
             eco: EcoMode::Off,
             eco_custom: Eco::default(),
             eco_apps: vec![],

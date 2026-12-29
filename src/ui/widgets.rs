@@ -84,7 +84,7 @@ pub fn primary(ui: &mut Ui, s: &str) -> Response {
     ui.add(Button::new(RichText::new(s).font(bold(16.0)).color(p.on_signal)).fill(p.signal).stroke(Stroke::NONE))
 }
 
-/// Переключатель из нескольких положений: выбранное закрашено сигнальным.
+/// Переключатель из нескольких положений: выбранное закрашено сигнальным. Что не влезло, уходит на новую строку.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, options: &[(T, &str)], size: f32) -> bool {
     let p = pal(ui);
     let pad = size * 0.8;
@@ -93,20 +93,32 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, opti
         .map(|(_, s)| ui.painter().layout_no_wrap(s.to_string(), bold(size), p.ink).size().x + pad * 2.0)
         .collect();
     let h = size * 2.1;
-    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum(), h), Sense::hover());
+    let total: f32 = widths.iter().sum();
+    // Внутри строки с переносом «свободное место» считается от курсора, а новая строка начнётся с края.
+    let room = if ui.layout().main_wrap() { ui.max_rect().width() } else { ui.available_width() };
+    let mut spots: Vec<Rect> = vec![];
+    let (mut x, mut y) = (0.0, 0.0);
+    for w in &widths {
+        if x > 0.0 && x + w > room + 0.5 && total > room {
+            (x, y) = (0.0, y + h);
+        }
+        spots.push(Rect::from_min_size(pos2(x, y), vec2(*w, h)));
+        x += w;
+    }
+    let wide = spots.iter().map(|r| r.right()).fold(0.0, f32::max);
+    let (rect, _) = ui.allocate_exact_size(vec2(wide, y + h), Sense::hover());
     ui.painter().rect_filled(rect, 4.0, p.bg);
     // Жёлтая плашка переезжает к новому положению, а не перескакивает.
     if let Some(i) = options.iter().position(|(v, _)| v == value) {
         let key = ui.scope_id().with((id, "plate"));
         let ease = |n: &str, v: f32| ui.ctx().animate_value_with_time(key.with(n), v, 0.14);
-        let left = ease("x", widths[..i].iter().sum());
-        let plate = Rect::from_min_size(rect.min + vec2(left, 0.0), vec2(ease("w", widths[i]), h));
+        let spot = spots[i];
+        let plate = Rect::from_min_size(rect.min + vec2(ease("x", spot.left()), ease("y", spot.top())), vec2(ease("w", spot.width()), h));
         ui.painter().rect_filled(plate, 4.0, p.signal);
     }
-    let (mut x, mut changed) = (rect.left(), false);
-    for ((v, label), w) in options.iter().zip(widths) {
-        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(w, h));
-        x += w;
+    let mut changed = false;
+    for ((v, label), spot) in options.iter().zip(spots) {
+        let r = spot.translate(rect.min.to_vec2());
         let resp = ui.interact(r, ui.scope_id().with((id, *label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let on = *value == *v;
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
@@ -136,13 +148,68 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     r.widget_info(|| WidgetInfo::selected(Role::Switch, true, *on, name));
     let k = ui.ctx().animate_bool_responsive(r.id, *on);
     let track = p.line.lerp_to_gamma(p.signal, k);
-    ui.painter().rect_filled(rect, 4.0, track);
+    ui.painter().rect(rect, 4.0, track, Stroke::new(1.0, p.muted.lerp_to_gamma(p.signal, k)), StrokeKind::Inside);
     let knob = Rect::from_center_size(pos2(lerp(rect.left() + 12.0..=rect.right() - 12.0, k), rect.center().y), vec2(16.0, 16.0));
     ui.painter().rect_filled(knob, 2.0, if *on { p.on_signal } else { p.raised });
     if r.has_focus() {
         ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, p.ink), StrokeKind::Outside);
     }
     r
+}
+
+/// Переключатель с подписью справа: нажимается и сама подпись. Пояснение, если есть, стоит под ней.
+pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, note: &str) -> bool {
+    let mut changed = false;
+    ui.horizontal_top(|ui| {
+        changed = toggle(ui, on, name).changed();
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(2.0);
+            if ui.add(Label::new(name).wrap().sense(Sense::CLICK)).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                *on = !*on;
+                changed = true;
+            }
+            if !note.is_empty() {
+                hint(ui, note);
+            }
+        });
+    });
+    changed
+}
+
+/// Свёрнутый раздел. Справа видно главное из него, поэтому открывать нужно только чтобы поменять.
+pub fn fold(ui: &mut Ui, id: &str, name: &str, brief: &str, add: impl FnOnce(&mut Ui)) {
+    let p = pal(ui);
+    let id = Id::unique(("fold", id));
+    let mut st = collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    let r = ui.interact(rect, id.with("head"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    r.widget_info(|| WidgetInfo::selected(Role::Button, true, st.is_open(), name));
+    if r.clicked() {
+        st.toggle(ui);
+    }
+    let g = ui.painter();
+    g.hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.line.gamma_multiply(0.6)));
+    if r.hovered() {
+        g.rect_filled(rect.shrink2(vec2(0.0, 2.0)), 4.0, p.line.gamma_multiply(0.35));
+    }
+    if r.has_focus() {
+        g.rect_stroke(rect.shrink(2.0), 4.0, Stroke::new(2.0, p.ink), StrokeKind::Inside);
+    }
+    // Уголок поворачивается вниз, когда раздел открыт.
+    let turn = emath::Rot2::from_angle(st.openness(ui.ctx()) * std::f32::consts::FRAC_PI_2);
+    let c = pos2(rect.left() + 8.0, rect.center().y);
+    let tip = [vec2(-2.5, -4.5), vec2(2.5, 0.0), vec2(-2.5, 4.5)].map(|v| c + turn * v);
+    g.add(Shape::line(tip.to_vec(), Stroke::new(2.0, p.ink)));
+    let head = g.text(pos2(rect.left() + 20.0, rect.center().y), Align2::LEFT_CENTER, name, bold(16.0), p.ink);
+    let rest = Rect::from_min_max(pos2(head.right() + 12.0, rect.top()), rect.max - vec2(4.0, 0.0));
+    cell(ui, rest, brief, text(15.0), p.muted, Align::Max);
+    st.show_body_unindented(ui, |ui| {
+        ui.add_space(2.0);
+        add(ui);
+        ui.add_space(10.0);
+    });
+    st.store(ui.ctx());
 }
 
 /// Строка настройки: название и пояснение слева, управление справа.
@@ -167,8 +234,10 @@ pub fn setting(ui: &mut Ui, name: &str, note: &str, control: impl FnOnce(&mut Ui
 /// Ползунок с подписью и значением над дорожкой.
 pub fn slide(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, unit: &str) -> bool {
     let p = pal(ui);
-    let (rect, mut r) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click_and_drag());
-    r = r.on_hover_cursor(CursorIcon::ResizeHorizontal);
+    let (rect, area) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    // Ловим только дорожку: щелчок по подписи не должен менять значение.
+    let grip = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 26.0), rect.max);
+    let r = ui.interact(grip, area.id.with("grip"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
     let (lo, hi) = (*range.start(), *range.end());
     let track = Rect::from_min_max(pos2(rect.left() + 6.0, rect.bottom() - 16.0), pos2(rect.right() - 6.0, rect.bottom() - 10.0));
     let before = *v;

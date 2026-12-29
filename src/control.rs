@@ -159,7 +159,7 @@ impl Why {
             Why::Fight => "Скорость меняет кто-то ещё. Закройте FanControl, Armoury Crate, MSI Center и похожие программы",
             Why::Refused => "Карта не слушается: похоже, драйвер не даёт ею управлять",
             Why::Manual => "Скорость задана вручную",
-            Why::Curve => "Идёт по кривой",
+            Why::Curve => "Идёт по вашему графику",
             Why::Panic => "Перегрев, полный ход",
             Why::Spike => "Короткий скачок, пока не разгоняюсь",
             Why::Ahead => "Нагрузка выросла, разгоняюсь заранее",
@@ -314,7 +314,7 @@ impl FanState {
             return None;
         }
         match fan.avoid {
-            Some((lo, hi)) if out > lo && out < hi => Some(if fan.place != Place::Pump && out < (lo + hi) / 2.0 { lo.max(fan.low()) } else { hi }),
+            Some((lo, hi)) if out > lo && out < hi => Some(if fan.place != Place::Pump && lo >= fan.low() && out < (lo + hi) / 2.0 { lo } else { hi }),
             _ => Some(out),
         }
     }
@@ -510,6 +510,15 @@ mod tests {
         for (ask, got) in [(39.0, 39.0), (42.0, 40.0), (48.0, 50.0), (55.0, 55.0)] {
             assert_eq!(run(&mut FanState::default(), &Mode::Fixed(ask), &f, &at(40.0)), Some(got));
         }
+    }
+
+    /// Гул начинается ниже наименьших оборотов вентилятора: отступать вниз некуда, иначе он так и гудел бы.
+    #[test]
+    fn hum_at_the_very_bottom_is_passed_upwards() {
+        let mut f = fan(Place::Rear);
+        f.min = 24.0;
+        f.avoid = Some((21.0, 30.0));
+        assert_eq!(run(&mut FanState::default(), &Mode::Fixed(24.0), &f, &at(40.0)), Some(30.0));
     }
 
     #[test]

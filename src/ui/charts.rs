@@ -75,12 +75,21 @@ fn ago(s: f32) -> String {
     if s < 2 { "сейчас".into() } else if s < 60 { format!("{s} с назад") } else { format!("{}:{:02} назад", s / 60, s % 60) }
 }
 
+/// Подписям и кнопкам нужно около 590 точек. На узком окне подписи встают под кнопками.
+fn narrow(width: f32) -> bool {
+    width < 600.0
+}
+pub fn height(width: f32) -> f32 {
+    if narrow(width) { 226.0 } else { 200.0 }
+}
+
 /// Температуры и под ними обороты. Подписи сверху показывают «сейчас», а под курсором то, что было в ту минуту.
 pub fn history(ui: &mut Ui, rect: Rect, live: &Live, span: &mut usize, target: Option<f32>) {
     let p = pal(ui);
     let h = &live.history;
     let head = Rect::from_min_size(rect.min, vec2(rect.width(), 30.0));
-    let plot = Rect::from_min_max(pos2(rect.left() + 30.0, head.bottom() + 8.0), pos2(rect.right() - 4.0, rect.bottom() - 62.0));
+    let legend = if narrow(rect.width()) { head.translate(vec2(0.0, 28.0)) } else { head };
+    let plot = Rect::from_min_max(pos2(rect.left() + 30.0, legend.bottom() + 8.0), pos2(rect.right() - 4.0, rect.bottom() - 62.0));
     let fans = Rect::from_min_max(pos2(plot.left(), plot.bottom() + 12.0), pos2(plot.right(), rect.bottom() - 20.0));
 
     ui.scope_builder(UiBuilder::new().max_rect(head).layout(Layout::right_to_left(Align::Center)), |ui| {
@@ -142,10 +151,10 @@ pub fn history(ui: &mut Ui, rect: Rect, live: &Live, span: &mut usize, target: O
             inside.circle(c, 4.5, color, Stroke::new(2.0, p.panel));
         }
         // Подпись чернилами, цвет линии несёт метка рядом.
-        g.rect_filled(Rect::from_center_size(pos2(lx + 7.0, head.center().y), vec2(14.0, 4.0)), 2.0, color);
-        let r = g.text(pos2(lx + 21.0, head.center().y), Align2::LEFT_CENTER, name, text(14.5), p.muted);
+        g.rect_filled(Rect::from_center_size(pos2(lx + 7.0, legend.center().y), vec2(14.0, 4.0)), 2.0, color);
+        let r = g.text(pos2(lx + 21.0, legend.center().y), Align2::LEFT_CENTER, name, text(14.5), p.muted);
         let val = v.map_or("–".into(), |v| format!("{v:.0}{unit}"));
-        g.text(pos2(r.right() + 6.0, head.center().y), Align2::LEFT_CENTER, val, bold(15.0), p.ink);
+        g.text(pos2(r.right() + 6.0, legend.center().y), Align2::LEFT_CENTER, val, bold(15.0), p.ink);
         lx = r.right() + 56.0;
     }
     if let (Some(m), Some(b)) = (mouse, back) {

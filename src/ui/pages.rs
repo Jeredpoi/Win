@@ -76,6 +76,10 @@ impl State {
         self.rates = Job::default();
         self.autostart = Job::default();
     }
+    pub fn autostart(&mut self, ctx: &Context) -> Option<bool> {
+        load(&mut self.autostart, ctx, sys::autostart);
+        self.autostart.value
+    }
     pub fn plans(&mut self, ctx: &Context) -> Vec<Plan> {
         load(&mut self.plans, ctx, sys::plans);
         self.plans.value.clone().unwrap_or_default()
@@ -718,9 +722,9 @@ impl App {
         setting(ui, "Тема", "", |ui| {
             segmented(ui, "theme", &mut self.cfg.theme, &[(Theme::System, "Как в Windows"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")], 15.0);
         });
-        load(&mut self.pages.autostart, ui.ctx(), sys::autostart);
+        let auto = self.pages.autostart(ui.ctx());
         setting(ui, "Запускать вместе с Windows", "Сразу в трей и без вопроса о правах. Без этого после перезагрузки вентиляторами снова управляет BIOS", |ui| {
-            if let Some(mut on) = self.pages.autostart.value
+            if let Some(mut on) = auto
                 && toggle(ui, &mut on, "Запускать вместе с Windows").changed()
             {
                 self.act(ui.ctx(), if on { "Автозапуск включён" } else { "Автозапуск выключен" }, move || sys::set_autostart(on));
