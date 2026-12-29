@@ -229,6 +229,22 @@ impl CaseView {
             g.rect_stroke(r, 6.0, Stroke::new(2.0, CHAMBER_INK), StrokeKind::Outside);
         }
 
+        // Обороты под каждым вентилятором, если им есть место.
+        if k > 0.8 {
+            for (c, place, r) in &fans {
+                let b = shown(&s, r);
+                let v = c.rpm.unwrap_or(0.0);
+                let label = if v < 1.0 { "стоит".into() } else { format!("{:.0} об/мин", ease(ui, Id::unique(("case-rpm", &c.id)), v, 0.8)) };
+                let job = ui.painter().layout_no_wrap(label, bold(13.0), CHAMBER_INK);
+                // У карты вентилятор лежит, подпись под ним. У стоячих она поверх нижнего края рамки.
+                let at = if *place == Place::Gpu { b.center_bottom() + vec2(0.0, 9.0) } else { b.center_bottom() - vec2(0.0, 6.0) };
+                let half = job.size() / 2.0 + vec2(5.0, 1.0);
+                let at = at.clamp(rect.min + half, rect.max - half);
+                g.rect_filled(Rect::from_center_size(at, half * 2.0), 3.0, CHAMBER.gamma_multiply(0.82));
+                g.galley(at - job.size() / 2.0, job, CHAMBER_INK);
+            }
+        }
+
         // Показания стоят у самого железа: у процессора рядом с башней, у карты на её торце.
         let small = |s: f32| (s * k).max(12.0);
         let grade = |t: Option<f32>, name: &str| {
@@ -248,9 +264,20 @@ impl CaseView {
         let deck = mm(20.0, (DECK + FLOOR) / 2.0);
         if seen.is_empty() {
             g.text(deck, Align2::LEFT_CENTER, "Вентиляторы пока не найдены", text(small(17.0)), CHAMBER_INK);
-        } else if let Some(w) = live.history.back().and_then(|s| s.watts) {
+        } else if let Some(w) = live.wall.or(live.history.back().and_then(|s| s.watts)) {
+            // Ваттметр в розетке показывает вдвое больше чипов: прямо говорим, что посчитано.
+            let what = match (live.wall, i.cpu_w, i.gpu_w) {
+                (Some(_), ..) => "от розетки, примерно",
+                (_, Some(_), Some(_)) => "только процессор и видеокарта",
+                (_, Some(_), _) => "только процессор",
+                _ => "только видеокарта",
+            };
             let r = g.text(deck, Align2::LEFT_CENTER, format!("{:.0} Вт", soft("watts", w)), num(30.0 * k), CHAMBER_INK);
-            g.text(pos2(r.right() + 10.0 * k, r.center().y + 2.0 * k), Align2::LEFT_CENTER, "процессор и видеокарта", text(small(13.0)), CHAMBER_MUTED);
+            let r = r | g.text(pos2(r.right() + 10.0 * k, r.center().y + 2.0 * k), Align2::LEFT_CENTER, what, text(small(13.0)), CHAMBER_MUTED);
+            let tip = ui.interact(r, Id::unique("watts-tip"), Sense::hover());
+            if live.wall.is_none() {
+                tip.on_hover_text("Ваттметр в розетке покажет больше: сюда не входят плата, память, диски, монитор и потери блока питания.\nЕсли он у вас есть, сверьте показания на странице «Энергия», и здесь будет расход от розетки.");
+            }
         }
     }
 

@@ -33,10 +33,17 @@ impl Eco {
     fn knob(&self, k: Knob, was: u32) -> u32 {
         match k {
             Knob::CpuMax | Knob::CpuMax1 => self.cpu_max.min(was),
+            // «Высокая производительность» держит здесь 100% и не даёт процессору отдыхать.
+            Knob::CpuMin | Knob::CpuMin1 => was.min(5),
             Knob::Boost => if self.boost { was } else { 0 },
             Knob::Epp | Knob::Epp1 => self.epp.max(was),
             Knob::Pcie => if self.pcie { 2 } else { was },
         }
+    }
+
+    /// Есть ли что менять в процессоре. Иначе режим питания Windows не трогаем.
+    fn slows_cpu(&self) -> bool {
+        self.cpu_max < 100 || !self.boost || self.epp > 0
     }
 
     /// Лимит в ваттах в пределах, которые разрешает карта.
@@ -54,7 +61,7 @@ impl Default for Eco {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EcoMode {
     #[default]
     Off,
@@ -83,6 +90,47 @@ impl EcoMode {
     }
 }
 
+/// Что включить. Экономия, записанная в пресете, постоянная; общая с `auto` отступает под нагрузкой.
+/// Лимит видеокарты в этом случае не трогаем: без нагрузки он ничего не меняет, а под нагрузкой мешал бы.
+pub fn wish(preset: Option<EcoMode>, common: EcoMode, custom: Eco, auto: bool, busy: bool) -> Option<Eco> {
+    match preset {
+        Some(m) => m.eco(custom),
+        None if !auto => common.eco(custom),
+        None if busy => None,
+        None => common.eco(custom).map(|e| Eco { gpu: 100, ..e }),
+    }
+}
+
+/// Решает, занят ли ПК. Нагрузка 1 значит «пора дать полную скорость».
+/// Включаемся за секунды, успокаиваемся около минуты: иначе план дёргался бы на каждой заставке.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Auto {
+    fast: f32,
+    slow: f32,
+    busy: bool,
+}
+
+impl Auto {
+    /// Загрузка всего процессора, самого занятого ядра и видеокарты, проценты.
+    pub fn step(&mut self, cpu: f32, core: f32, gpu: f32, dt: f32) -> bool {
+        let x = (cpu / 40.0).max(core / 90.0).max(gpu / 50.0);
+        let x = if x.is_finite() { x.clamp(0.0, 1.5) } else { 0.0 };
+        self.fast += (x - self.fast) * (1.0 - (-dt / 3.0).exp());
+        self.slow += (x - self.slow) * (1.0 - (-dt / 45.0).exp());
+        if self.busy {
+            self.busy = self.slow > 0.45 || self.fast > 0.6;
+        } else if self.fast >= 1.0 {
+            self.busy = true;
+            self.slow = self.slow.max(self.fast);
+        }
+        self.busy
+    }
+    /// Нагрузки почти нет и давно не было: такие минуты честно сравнивать между собой.
+    pub fn calm(&self) -> bool {
+        !self.busy && self.fast < 0.35 && self.slow < 0.35
+    }
+}
+
 /// Настройки плана питания, которые трогает экономия.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Knob {
@@ -93,8 +141,15 @@ pub enum Knob {
     Epp,
     Epp1,
     Pcie,
+    CpuMin,
+    CpuMin1,
 }
-const KNOBS: [Knob; 6] = [Knob::CpuMax, Knob::CpuMax1, Knob::Boost, Knob::Epp, Knob::Epp1, Knob::Pcie];
+const KNOBS: [Knob; 8] =
+    [Knob::CpuMax, Knob::CpuMax1, Knob::CpuMin, Knob::CpuMin1, Knob::Boost, Knob::Epp, Knob::Epp1, Knob::Pcie];
+
+/// Режимы питания Windows 11, он же ползунок в «Параметрах». Их значения важнее значений плана.
+const MODE_BALANCED: &str = "00000000-0000-0000-0000-000000000000";
+const MODE_EFFICIENT: &str = "961cc777-2547-4f9d-8174-7d86181b8a7a";
 
 /// Через сколько секунд простоя что-то засыпает. Ноль значит «никогда».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,15 +192,27 @@ pub fn parse_gpus(csv: &str) -> Vec<Gpu> {
 pub struct Backup {
     pub plans: BTreeMap<String, BTreeMap<Knob, u32>>,
     pub gpus: BTreeMap<String, f32>,
+    /// План человека, который был включён до плана из пресета.
+    pub home: Option<String>,
+    /// План из пресета. Если включён уже не он, значит, человек сменил план сам.
+    pub ours: Option<String>,
+    /// Режим питания Windows 11.
+    pub mode: Option<String>,
 }
 
 impl Backup {
     fn is_empty(&self) -> bool {
-        self.plans.is_empty() && self.gpus.is_empty()
+        *self == Self::default()
     }
     fn load() -> Res<Self> {
         let path = Config::dir().join("power_backup.json");
-        let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Self::default()) };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            // Файл есть, но не читается: считать его пустым нельзя, иначе экономные значения запишутся как исходные.
+            Err(e) if e.kind() != std::io::ErrorKind::InvalidData => return Err(format!("Не читается запись исходных настроек питания: {e}")),
+            Err(_) => String::new(),
+        };
         serde_json::from_str(&text).map_err(|_| {
             let _ = std::fs::rename(&path, path.with_extension("broken.json"));
             "Запись исходных настроек питания повреждена. Проверьте план питания в Windows".into()
@@ -183,6 +250,9 @@ pub trait Power {
     /// `None`, если на этом ПК такой настройки нет.
     fn read(&mut self, scheme: &str, k: Knob) -> Option<u32>;
     fn write(&mut self, scheme: &str, k: Knob, v: u32) -> Res<()>;
+    /// Режим питания Windows 11. `None`, если Windows о нём не знает.
+    fn mode(&mut self) -> Option<String>;
+    fn set_mode(&mut self, mode: &str) -> Res<()>;
     fn gpus(&mut self) -> Vec<Gpu>;
     fn set_gpu(&mut self, id: &str, watts: f32) -> Res<()>;
     fn load(&mut self) -> Res<Backup>;
@@ -224,36 +294,102 @@ fn restore_plans(hw: &mut dyn Power, b: &mut Backup, keep: Option<&str>, err: &m
     touched
 }
 
-/// Приводит систему к нужному виду: сначала план, потом экономия. `plan` задан, только если его пора сменить.
-pub fn apply(hw: &mut dyn Power, plan: Option<&str>, eco: Option<&Eco>) -> Res<()> {
-    let mut err = None;
-    let mut b = hw.load().unwrap_or_else(|e| {
-        err = Some(e);
-        Backup::default()
-    });
-    let mut touched = false;
-    if let Some(p) = plan
-        && hw.scheme().as_deref() != Some(p)
-    {
+/// Что сделать с самим планом питания.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Go {
+    /// Включить план из пресета.
+    To(String),
+    /// Вернуть план, который был у человека.
+    Home,
+}
+
+/// Меняет план и помнит, какой был у человека.
+fn switch(hw: &mut dyn Power, b: &mut Backup, now: &str, go: Go, err: &mut Option<String>) -> Res<()> {
+    let (to, home) = match go {
+        Go::To(p) => {
+            let home = b.home.clone().unwrap_or(now.into());
+            (p, home)
+        }
+        Go::Home => match b.home.clone() {
+            Some(h) => (h.clone(), h),
+            None => return Ok(()),
+        },
+    };
+    let back = to == home;
+    if to != now {
+        if !hw.exists(&to) {
+            if back {
+                // План человека удалили: возвращаться некуда, остаёмся на текущем.
+                (b.home, b.ours) = (None, None);
+                return hw.save(b);
+            }
+            err.get_or_insert("План питания из пресета удалён из Windows".into());
+            return Ok(());
+        }
         // Старый план покидаем таким, каким он был до нас.
-        touched |= restore_plans(hw, &mut b, Some(p), &mut err);
-        first(&mut err, hw.activate(p).map_err(|e| format!("План питания: {e}")));
+        restore_plans(hw, b, Some(&to), err);
+        if !back {
+            let old = (b.home.replace(home), b.ours.replace(to.clone()));
+            hw.save(b)?;
+            if !first(err, hw.activate(&to).map_err(|e| format!("План питания: {e}"))) {
+                (b.home, b.ours) = old;
+                first(err, hw.save(b));
+            }
+            return Ok(());
+        }
+        if !first(err, hw.activate(&to).map_err(|e| format!("План питания: {e}"))) {
+            return Ok(());
+        }
     }
-    let Some(now) = hw.scheme() else { return Err(err.unwrap_or("Windows не сообщила текущий план питания".into())) };
-    touched |= restore_plans(hw, &mut b, eco.map(|_| now.as_str()), &mut err);
+    if back && b.home.is_some() {
+        (b.home, b.ours) = (None, None);
+        first(err, hw.save(b));
+    }
+    Ok(())
+}
+
+/// Приводит систему к нужному виду: сначала план, потом экономия.
+/// `go` забираем, как только план сменился: второй раз включать его нельзя, человек мог выбрать другой.
+pub fn apply(hw: &mut dyn Power, go: &mut Option<Go>, eco: Option<&Eco>) -> Res<()> {
+    // Не знаем исходных значений, значит, ничего не трогаем.
+    let mut b = hw.load()?;
+    let silent = || "Windows не сообщила текущий план питания".to_string();
+    let mut now = hw.scheme().ok_or_else(silent)?;
+    let mut err = None;
+    if b.ours.as_ref().is_some_and(|p| *p != now) {
+        // План сменили в самой Windows: теперь это и есть выбор человека.
+        (b.home, b.ours) = (None, None);
+        hw.save(&b)?;
+    }
+    if let Some(g) = go.clone() {
+        switch(hw, &mut b, &now, g, &mut err)?;
+        *go = None;
+        now = hw.scheme().ok_or_else(silent)?;
+    }
+    let mut touched = restore_plans(hw, &mut b, eco.map(|_| now.as_str()), &mut err);
 
     let limits_gpu = eco.is_some_and(|e| e.gpu < 100);
     let gpus = if limits_gpu || !b.gpus.is_empty() { hw.gpus() } else { vec![] };
+    let mode = hw.mode();
+    let calm_mode = |m: &str| m == MODE_BALANCED || m == MODE_EFFICIENT;
     if let Some(eco) = eco {
         let before = b.clone();
-        if !b.plans.contains_key(&now) {
-            let values = KNOBS.iter().filter_map(|k| hw.read(&now, *k).map(|v| (*k, v))).collect();
-            b.plans.insert(now.clone(), values);
+        let kept = b.plans.entry(now.clone()).or_default();
+        for k in KNOBS {
+            // Запись могла остаться от старой версии, которая знала не все настройки.
+            if !kept.contains_key(&k) && let Some(v) = hw.read(&now, k) {
+                kept.insert(k, v);
+            }
         }
         if limits_gpu {
             for g in &gpus {
                 b.gpus.entry(g.id.clone()).or_insert(g.limit);
             }
+        }
+        // «Наилучшая производительность» перебила бы всё, что мы запишем в план.
+        let mode = mode.as_ref().filter(|m| eco.slows_cpu() && !calm_mode(m));
+        if let Some(m) = mode {
+            b.mode = Some(m.clone());
         }
         if b != before {
             // Без записи исходных значений ничего не трогаем.
@@ -266,10 +402,22 @@ pub fn apply(hw: &mut dyn Power, plan: Option<&str>, eco: Option<&Eco>) -> Res<(
                 touched = true;
             }
         }
+        if mode.is_some() {
+            first(&mut err, hw.set_mode(MODE_BALANCED));
+        }
     }
     if touched {
         // Записанное начинает действовать только после повторного включения плана.
         first(&mut err, hw.activate(&now));
+    }
+    if !eco.is_some_and(Eco::slows_cpu)
+        && let (Some(was), Some(m)) = (b.mode.clone(), mode)
+    {
+        // Другой режим человек выбрал уже сам, его и оставляем.
+        if m != MODE_BALANCED || first(&mut err, hw.set_mode(&was)) {
+            b.mode = None;
+            first(&mut err, hw.save(&b));
+        }
     }
     let mut left = b.gpus.clone();
     for g in &gpus {
@@ -280,8 +428,10 @@ pub fn apply(hw: &mut dyn Power, plan: Option<&str>, eco: Option<&Eco>) -> Res<(
             left.remove(&g.id);
         }
     }
-    // Лимит живёт до перезагрузки, так что вынутую карту восстанавливать незачем.
-    left.retain(|id, _| gpus.iter().any(|g| g.id == *id));
+    if !gpus.is_empty() {
+        // Карту вынули, восстанавливать нечего. А вот пустой ответ значит лишь, что драйвер сейчас занят.
+        left.retain(|id, _| gpus.iter().any(|g| g.id == *id));
+    }
     if left != b.gpus {
         b.gpus = left;
         first(&mut err, hw.save(&b));
@@ -302,32 +452,57 @@ pub struct Keeper {
     sent: Option<Want>,
 }
 
+const LOOK: Duration = Duration::from_secs(5);
+
 impl Keeper {
     pub fn start(mut hw: impl Power + Send + 'static, say: impl Fn(String) + Send + 'static) -> Self {
         let (tx, rx) = channel::<Want>();
         let run = move || {
-            let (mut last, mut on) = (Want::default(), None);
+            let mut last: Option<Want> = None;
+            let (mut on, mut go, mut told) = (None, None, None);
+            // Когда попробовать ещё раз после неудачи и сколько раз уже пробовали.
+            let (mut again, mut tries) = (None::<Instant>, 0);
             loop {
-                let mut got = match rx.recv_timeout(Duration::from_secs(5)) {
+                let t = Instant::now();
+                let mut got = match rx.recv_timeout(LOOK) {
                     Ok(w) => Some(w),
                     Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        // Без «Тяги» вернуть всё было бы некому.
+                        if let Err(e) = apply(&mut hw, &mut Some(Go::Home), None) {
+                            say(e);
+                        }
+                        return;
+                    }
                 };
+                // После сна драйвер видеокарты мог забыть лимит.
+                let slept = t.elapsed() > LOOK * 6;
                 got = rx.try_iter().last().or(got);
-                let r = if let Some(w) = got {
+                if let Some(w) = got {
                     // Тот же план второй раз не включаем: человек мог сменить его сам.
-                    let plan = w.plan.clone().filter(|_| w.plan != last.plan);
-                    last = w;
-                    apply(&mut hw, plan.as_deref(), last.eco.as_ref())
-                } else if last.eco.is_some() && hw.scheme() != on {
-                    // План сменили в самой Windows: экономия переезжает следом.
-                    apply(&mut hw, None, last.eco.as_ref())
-                } else {
+                    if last.as_ref().is_none_or(|l| l.plan != w.plan) {
+                        go = Some(w.plan.clone().map_or(Go::Home, Go::To));
+                    }
+                    last = Some(w);
+                    tries = 0;
+                } else if last.is_none() || !(slept || again.is_some_and(|t| Instant::now() > t) || hw.scheme() != on) {
                     continue;
-                };
+                }
+                let r = apply(&mut hw, &mut go, last.as_ref().and_then(|w| w.eco.as_ref()));
                 on = hw.scheme();
+                again = None;
                 if let Err(e) = r {
-                    say(e);
+                    tries += 1;
+                    if tries < 5 {
+                        again = Some(Instant::now() + Duration::from_secs(30));
+                    }
+                    // Одну и ту же беду дважды не повторяем.
+                    if told.as_ref() != Some(&e) {
+                        say(e.clone());
+                        told = Some(e);
+                    }
+                } else {
+                    (told, tries) = (None, 0);
                 }
             }
         };
@@ -339,11 +514,18 @@ impl Keeper {
             self.sent = Some(w);
         }
     }
-    /// Даёт закончить начатое, но выход из программы надолго не держит.
-    pub fn finish(self, limit: Duration) {
-        drop(self.tx);
+    /// Начинает возвращать план и лимит как было. Дождаться конца можно через `wait`.
+    pub fn close(self) -> Closing {
+        Closing(self.thread)
+    }
+}
+
+pub struct Closing(std::thread::JoinHandle<()>);
+impl Closing {
+    /// Не успели: запись исходных значений цела, и всё вернётся при следующем запуске.
+    pub fn wait(self, limit: Duration) {
         let t = Instant::now();
-        while !self.thread.is_finished() && t.elapsed() < limit {
+        while !self.0.is_finished() && t.elapsed() < limit {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -406,13 +588,19 @@ mod real {
     use super::super::win::{guid_text, last_error, plan_guids, run, system};
     use super::*;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, LocalFree};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, LRESULT, LocalFree, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Power::*;
     use windows_sys::Win32::System::Threading::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
     use windows_sys::core::GUID;
 
     const CPU: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
     const CPU_MAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
+    const CPU_MIN: GUID = GUID::from_u128(0x893dee8e_2bef_41e0_89c6_b55d0929964c);
+    const CPU_MIN1: GUID = GUID::from_u128(0x893dee8e_2bef_41e0_89c6_b55d0929964d);
     const CPU_MAX1: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ed);
     const BOOST: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
     const EPP: GUID = GUID::from_u128(0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863);
@@ -430,6 +618,8 @@ mod real {
         match k {
             Knob::CpuMax => (CPU, CPU_MAX),
             Knob::CpuMax1 => (CPU, CPU_MAX1),
+            Knob::CpuMin => (CPU, CPU_MIN),
+            Knob::CpuMin1 => (CPU, CPU_MIN1),
             Knob::Boost => (CPU, BOOST),
             Knob::Epp => (CPU, EPP),
             Knob::Epp1 => (CPU, EPP1),
@@ -478,7 +668,59 @@ mod real {
         check(unsafe { PowerSetActiveScheme(null_mut(), &a) })
     }
 
+    /// Функции режима питания есть только в Windows 11, поэтому ищем их при работе, а не при запуске.
+    fn mode_fn(name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
+        let dll: Vec<u16> = "powrprof.dll\0".encode_utf16().collect();
+        unsafe { GetProcAddress(GetModuleHandleW(dll.as_ptr()), name.as_ptr()) }
+    }
+    fn mode() -> Option<GUID> {
+        let f = mode_fn(b"PowerGetUserConfiguredACPowerMode\0")?;
+        let f: unsafe extern "system" fn(*mut GUID) -> u32 = unsafe { std::mem::transmute(f) };
+        let mut g = GUID::from_u128(0);
+        (unsafe { f(&mut g) } == ERROR_SUCCESS).then_some(g)
+    }
+    fn set_mode(g: &GUID) -> Res<()> {
+        let f = mode_fn(b"PowerSetUserConfiguredACPowerMode\0").ok_or("Windows не умеет менять режим питания")?;
+        let f: unsafe extern "system" fn(*const GUID) -> u32 = unsafe { std::mem::transmute(f) };
+        check(unsafe { f(g) }).map_err(|e| format!("Режим питания Windows: {e}"))
+    }
+
+    static ENDING: AtomicBool = AtomicBool::new(false);
+    static ON_END: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+    unsafe extern "system" fn end_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_ENDSESSION && w != 0 {
+            // Запускать программы уже поздно, а лимит видеокарты и сам не переживёт перезагрузку.
+            ENDING.store(true, Relaxed);
+            let f = ON_END.lock().ok().and_then(|mut f| f.take());
+            if let Some(f) = f {
+                f();
+            }
+            return 0;
+        }
+        unsafe { DefWindowProcW(h, msg, w, l) }
+    }
+
+    /// Windows выключается или человек выходит из системы. Окно программы об этом не узнаёт, поэтому держим своё, невидимое.
+    pub fn on_session_end(f: impl FnOnce() + Send + 'static) {
+        *ON_END.lock().unwrap() = Some(Box::new(f));
+        let run = || unsafe {
+            let name: Vec<u16> = "TyagaSessionEnd\0".encode_utf16().collect();
+            let class = WNDCLASSW { lpfnWndProc: Some(end_proc), lpszClassName: name.as_ptr(), ..std::mem::zeroed() };
+            RegisterClassW(&class);
+            let h = CreateWindowExW(0, name.as_ptr(), name.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null_mut());
+            let mut m: MSG = std::mem::zeroed();
+            while !h.is_null() && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&m);
+            }
+        };
+        let _ = std::thread::Builder::new().name("session".into()).spawn(run);
+    }
+
     pub fn gpus() -> Vec<Gpu> {
+        if ENDING.load(Relaxed) {
+            return vec![];
+        }
         let out = system("nvidia-smi.exe").args([GPU_QUERY, "--format=csv,noheader,nounits"]).output();
         out.map(|o| parse_gpus(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
     }
@@ -496,12 +738,18 @@ mod real {
                 c => c,
             };
             // Нулевая маска возвращает решение самой Windows.
-            let bit = if undo.is_none() { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 };
-            let st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: bit, StateMask: bit };
-            let size = size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
-            let ok = SetProcessInformation(h, ProcessPowerThrottling, (&raw const st).cast(), size) != 0
+            let throttle = |bit: u32| {
+                let st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: bit, StateMask: bit };
+                let size = size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
+                SetProcessInformation(h, ProcessPowerThrottling, (&raw const st).cast(), size) != 0
+            };
+            let ok = throttle(if undo.is_none() { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 })
                 && SetPriorityClass(h, undo.unwrap_or(IDLE_PRIORITY_CLASS)) != 0;
             let res = ok.then_some(was).ok_or_else(last_error);
+            if !ok && undo.is_none() {
+                // Включилось наполовину: вернуть потом было бы некому.
+                throttle(0);
+            }
             CloseHandle(h);
             res
         }
@@ -523,6 +771,12 @@ mod real {
         }
         fn write(&mut self, scheme: &str, k: Knob, v: u32) -> Res<()> {
             write(&guid(scheme).ok_or("Такого плана питания больше нет")?, knob(k), v)
+        }
+        fn mode(&mut self) -> Option<String> {
+            mode().map(|g| guid_text(&g))
+        }
+        fn set_mode(&mut self, m: &str) -> Res<()> {
+            set_mode(&guid(m).ok_or("Неизвестный режим питания")?)
         }
         fn gpus(&mut self) -> Vec<Gpu> {
             gpus()
@@ -560,6 +814,7 @@ mod demo {
     pub fn efficiency(_: u32, _: Option<u32>) -> Res<u32> {
         Err(DEMO.into())
     }
+    pub fn on_session_end(_: impl FnOnce() + Send + 'static) {}
 
     pub struct Real;
     impl Power for Real {
@@ -576,6 +831,12 @@ mod demo {
             None
         }
         fn write(&mut self, _: &str, _: Knob, _: u32) -> Res<()> {
+            Err(DEMO.into())
+        }
+        fn mode(&mut self) -> Option<String> {
+            None
+        }
+        fn set_mode(&mut self, _: &str) -> Res<()> {
             Err(DEMO.into())
         }
         fn gpus(&mut self) -> Vec<Gpu> {
@@ -606,6 +867,9 @@ mod tests {
         gpus: Vec<Gpu>,
         file: Backup,
         no_disk: bool,
+        /// Файл есть, но прочитать его не вышло.
+        unreadable: bool,
+        mode: Option<String>,
         /// Настройка, запись которой Windows не даёт.
         locked: Option<Knob>,
         log: Vec<String>,
@@ -650,6 +914,14 @@ mod tests {
             self.plans.get_mut(s).unwrap().insert(k, v);
             Ok(())
         }
+        fn mode(&mut self) -> Option<String> {
+            self.mode.clone()
+        }
+        fn set_mode(&mut self, m: &str) -> Res<()> {
+            assert!(self.file.mode.is_some(), "меняем режим без записи");
+            self.mode = Some(m.into());
+            Ok(())
+        }
         fn gpus(&mut self) -> Vec<Gpu> {
             self.gpus.clone()
         }
@@ -659,6 +931,9 @@ mod tests {
             Ok(())
         }
         fn load(&mut self) -> Res<Backup> {
+            if self.unreadable {
+                return Err("занято".into());
+            }
             Ok(self.file.clone())
         }
         fn save(&mut self, b: &Backup) -> Res<()> {
@@ -668,6 +943,17 @@ mod tests {
             self.file = b.clone();
             Ok(())
         }
+    }
+
+    /// Без смены плана.
+    fn stay(f: &mut Fake, eco: Option<&Eco>) -> Res<()> {
+        apply(f, &mut None, eco)
+    }
+    fn to(f: &mut Fake, plan: &str, eco: Option<&Eco>) -> Res<()> {
+        apply(f, &mut Some(Go::To(plan.into())), eco)
+    }
+    fn home(f: &mut Fake) -> Res<()> {
+        apply(f, &mut Some(Go::Home), None)
     }
 
     #[test]
@@ -695,16 +981,16 @@ mod tests {
     fn off_brings_back_exact_originals() {
         let mut f = fake();
         let clean = f.clone();
-        apply(&mut f, None, Some(&Eco::LIGHT)).unwrap();
+        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
         assert_eq!(f.plans["a"][&Knob::Boost], 0);
         assert_eq!(f.gpus[0].limit, 187.0);
         let kept = f.file.clone();
-        apply(&mut f, None, Some(&Eco::STRONG)).unwrap();
+        stay(&mut f, Some(&Eco::STRONG)).unwrap();
         assert_eq!(f.file, kept, "оригиналы не перезаписываются");
         assert_eq!(f.plans["a"][&Knob::CpuMax], 70);
-        apply(&mut f, None, Some(&Eco { boost: true, pcie: false, gpu: 100, ..Eco::LIGHT })).unwrap();
+        stay(&mut f, Some(&Eco { boost: true, pcie: false, gpu: 100, ..Eco::LIGHT })).unwrap();
         assert_eq!((f.plans["a"][&Knob::Boost], f.plans["a"][&Knob::Pcie], f.gpus[0].limit), (2, 1, 210.5));
-        apply(&mut f, None, None).unwrap();
+        stay(&mut f, None).unwrap();
         assert_eq!((&f.plans, &f.gpus), (&clean.plans, &clean.gpus));
         assert!(f.file.is_empty());
     }
@@ -713,17 +999,17 @@ mod tests {
     fn plan_switch_restores_the_old_plan_first() {
         let mut f = fake();
         let clean = f.clone();
-        apply(&mut f, None, Some(&Eco::STRONG)).unwrap();
+        stay(&mut f, Some(&Eco::STRONG)).unwrap();
         f.log.clear();
-        apply(&mut f, Some("b"), Some(&Eco::STRONG)).unwrap();
+        to(&mut f, "b", Some(&Eco::STRONG)).unwrap();
         let on = f.log.iter().position(|l| l == "on b").unwrap();
         assert!(on > 0 && f.log[..on].iter().all(|l| l == "write a"));
         assert_eq!((&f.plans["a"], f.plans["b"][&Knob::CpuMax]), (&clean.plans["a"], 70));
         // То же, если план сменили в самой Windows.
         f.now = "a".into();
-        apply(&mut f, None, Some(&Eco::STRONG)).unwrap();
+        stay(&mut f, Some(&Eco::STRONG)).unwrap();
         assert_eq!((&f.plans["b"], f.plans["a"][&Knob::CpuMax]), (&clean.plans["b"], 70));
-        apply(&mut f, None, None).unwrap();
+        stay(&mut f, None).unwrap();
         assert_eq!((&f.plans, &f.gpus), (&clean.plans, &clean.gpus));
     }
 
@@ -732,10 +1018,10 @@ mod tests {
         let mut f = fake();
         let clean = f.clone();
         f.no_disk = true;
-        assert!(apply(&mut f, None, Some(&Eco::LIGHT)).is_err());
+        assert!(stay(&mut f, Some(&Eco::LIGHT)).is_err());
         assert_eq!((&f.plans, &f.gpus), (&clean.plans, &clean.gpus));
         let mut f = fake();
-        apply(&mut f, None, None).unwrap();
+        stay(&mut f, None).unwrap();
         assert!(f.log.is_empty());
     }
 
@@ -743,51 +1029,267 @@ mod tests {
     fn locked_setting_and_deleted_plan_are_not_fatal() {
         let mut f = fake();
         f.locked = Some(Knob::Boost);
-        assert!(apply(&mut f, None, Some(&Eco::LIGHT)).is_err());
+        assert!(stay(&mut f, Some(&Eco::LIGHT)).is_err());
         assert_eq!((f.plans["a"][&Knob::Epp], f.gpus[0].limit), (60, 187.0));
-        apply(&mut f, None, None).unwrap();
+        stay(&mut f, None).unwrap();
         assert!(f.file.is_empty());
-        apply(&mut f, Some("b"), None).unwrap();
+        to(&mut f, "b", None).unwrap();
         f.locked = None;
-        apply(&mut f, None, Some(&Eco::LIGHT)).unwrap();
+        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
         f.plans.remove("b");
         f.now = "a".into();
-        apply(&mut f, None, None).unwrap();
+        stay(&mut f, None).unwrap();
         assert!(f.file.is_empty());
-        assert!(apply(&mut f, Some("нет"), Some(&Eco::LIGHT)).is_err());
+        assert!(to(&mut f, "нет", Some(&Eco::LIGHT)).is_err());
         assert_eq!(f.plans["a"][&Knob::Boost], 0, "экономия работает и без нового плана");
+    }
+
+    #[test]
+    fn preset_plan_returns_home_in_any_order() {
+        // Два пресета подряд: дом остаётся первым.
+        let mut f = fake();
+        let clean = f.clone();
+        f.plans.insert("c".into(), clean.plans["a"].clone());
+        to(&mut f, "b", Some(&Eco::STRONG)).unwrap();
+        to(&mut f, "c", Some(&Eco::STRONG)).unwrap();
+        assert_eq!((f.now.as_str(), f.file.home.as_deref()), ("c", Some("a")));
+        home(&mut f).unwrap();
+        assert_eq!((f.now.as_str(), &f.plans["a"], &f.plans["b"], &f.gpus), ("a", &clean.plans["a"], &clean.plans["b"], &clean.gpus));
+        assert!(f.file.is_empty());
+
+        // Человек сам сменил план в Windows: возвращать его на старый нельзя.
+        to(&mut f, "b", None).unwrap();
+        f.now = "c".into();
+        stay(&mut f, None).unwrap();
+        home(&mut f).unwrap();
+        assert_eq!((f.now.as_str(), f.file.is_empty()), ("c", true));
+
+        // То же, но сменил он его, пока «Тяга» не работала.
+        to(&mut f, "b", None).unwrap();
+        f.now = "a".into();
+        to(&mut f, "b", None).unwrap();
+        assert_eq!(f.file.home.as_deref(), Some("a"));
+
+        // Пресет с планом человека: мы уже дома.
+        to(&mut f, "a", None).unwrap();
+        assert!(f.file.is_empty());
+
+        // План человека удалили, пока работал наш.
+        to(&mut f, "b", Some(&Eco::LIGHT)).unwrap();
+        f.plans.remove("a");
+        home(&mut f).unwrap();
+        assert_eq!((f.now.as_str(), &f.plans["b"], f.file.is_empty()), ("b", &clean.plans["b"], true));
+    }
+
+    #[test]
+    fn crash_is_picked_up_by_the_next_start() {
+        let mut f = fake();
+        let clean = f.clone();
+        to(&mut f, "b", Some(&Eco::STRONG)).unwrap();
+        // Упали, запустились с теми же настройками, упали снова, запустились с выключенной экономией и пресетом без плана.
+        let kept = f.file.clone();
+        to(&mut f, "b", Some(&Eco::STRONG)).unwrap();
+        assert_eq!(f.file, kept);
+        home(&mut f).unwrap();
+        assert_eq!((&f.now, &f.plans, &f.gpus), (&clean.now, &clean.plans, &clean.gpus));
+        // Обрыв между записью файла и включением плана.
+        f.file.home = Some("a".into());
+        f.file.ours = Some("b".into());
+        home(&mut f).unwrap();
+        assert_eq!((f.now.as_str(), f.file.is_empty()), ("a", true));
+    }
+
+    #[test]
+    fn unreadable_backup_blocks_changes_and_keeps_the_wish() {
+        let mut f = fake();
+        let clean = f.clone();
+        f.unreadable = true;
+        let mut go = Some(Go::To("b".into()));
+        assert!(apply(&mut f, &mut go, Some(&Eco::LIGHT)).is_err());
+        assert_eq!((&f.plans, &f.now, f.log.len()), (&clean.plans, &clean.now, 0));
+        f.unreadable = false;
+        apply(&mut f, &mut go, Some(&Eco::LIGHT)).unwrap();
+        assert_eq!((f.now.as_str(), go), ("b", None));
+    }
+
+    #[test]
+    fn silent_driver_does_not_lose_the_card_limit() {
+        let mut f = fake();
+        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
+        let card = std::mem::take(&mut f.gpus);
+        stay(&mut f, None).unwrap();
+        assert_eq!(f.file.gpus["GPU-1"], 210.5);
+        f.gpus = card;
+        stay(&mut f, None).unwrap();
+        assert_eq!((f.gpus[0].limit, f.file.is_empty()), (210.5, true));
+    }
+
+    #[test]
+    fn power_mode_does_not_override_eco() {
+        const FAST: &str = "ded574b5-45a0-4f42-8737-46345c09c238";
+        let mut f = Fake { mode: Some(FAST.into()), ..fake() };
+        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
+        assert_eq!(f.mode.as_deref(), Some(MODE_BALANCED));
+        stay(&mut f, None).unwrap();
+        assert_eq!((f.mode.as_deref(), f.file.is_empty()), (Some(FAST), true));
+        // Человек при включённой экономии выбрал другой режим: оставляем его выбор.
+        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
+        f.mode = Some(MODE_EFFICIENT.into());
+        stay(&mut f, None).unwrap();
+        assert_eq!((f.mode.as_deref(), f.file.is_empty()), (Some(MODE_EFFICIENT), true));
+        // Экономный режим экономнее нашего, его не трогаем.
+        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
+        assert_eq!((f.mode.as_deref(), &f.file.mode), (Some(MODE_EFFICIENT), &None));
+    }
+
+    #[test]
+    fn old_backup_learns_new_settings() {
+        let mut f = fake();
+        f.plans.get_mut("a").unwrap().insert(Knob::CpuMin, 100);
+        let clean = f.clone();
+        f.file = serde_json::from_str(r#"{"plans":{"a":{"CpuMax":100,"Boost":2}},"gpus":{}}"#).unwrap();
+        f.plans.get_mut("a").unwrap().insert(Knob::CpuMax, 70);
+        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
+        assert_eq!((f.file.plans["a"][&Knob::CpuMax], f.plans["a"][&Knob::CpuMin]), (100, 5));
+        stay(&mut f, None).unwrap();
+        assert_eq!(f.plans, clean.plans);
+    }
+
+    #[test]
+    fn auto_waits_for_real_load_and_for_real_calm() {
+        let mut a = Auto::default();
+        let mut run = |cpu, gpu, secs: u32| (0..secs).map(|_| a.step(cpu, cpu, gpu, 1.0)).collect::<Vec<_>>();
+        assert!(run(8.0, 10.0, 300).iter().all(|b| !b), "просмотр страниц");
+        assert!(!run(100.0, 0.0, 1)[0], "секундный всплеск");
+        run(5.0, 5.0, 30);
+        let game = run(30.0, 97.0, 600);
+        let start = game.iter().position(|b| *b).unwrap();
+        assert!((1..6).contains(&start) && game[start..].iter().all(|b| *b));
+        assert!(run(10.0, 5.0, 25).iter().all(|b| *b), "экран загрузки");
+        assert!(run(30.0, 97.0, 60).iter().all(|b| *b));
+        let after = run(5.0, 5.0, 200);
+        let end = after.iter().position(|b| !b).unwrap();
+        assert!((30..120).contains(&end) && after[end..].iter().all(|b| !b));
+        // Нагрузка у самого порога не должна дёргать план туда-сюда.
+        let edge: Vec<bool> = (0..600).flat_map(|i| run(if i % 2 == 0 { 55.0 } else { 20.0 }, 0.0, 3)).collect();
+        assert!(edge.windows(2).filter(|w| w[0] != w[1]).count() <= 1);
+        assert!(!Auto::default().step(f32::NAN, 0.0, 0.0, 1.0));
+        let mut a = Auto::default();
+        assert!((0..10).any(|_| a.step(9.0, 100.0, 3.0, 1.0)), "занято одно ядро");
+    }
+
+    #[test]
+    fn wish_follows_preset_then_load() {
+        let w = |p, auto, busy| wish(p, EcoMode::Strong, Eco::LIGHT, auto, busy);
+        assert_eq!(w(None, false, true), Some(Eco::STRONG));
+        assert_eq!(w(None, true, false), Some(Eco { gpu: 100, ..Eco::STRONG }));
+        assert_eq!(w(None, true, true), None);
+        assert_eq!(w(Some(EcoMode::Light), true, true), Some(Eco::LIGHT));
+        assert_eq!(w(Some(EcoMode::Off), true, false), None);
     }
 
     #[test]
     fn backup_survives_json() {
         let mut f = fake();
-        apply(&mut f, None, Some(&Eco::LIGHT)).unwrap();
+        stay(&mut f, Some(&Eco::LIGHT)).unwrap();
         let back: Backup = serde_json::from_str(&serde_json::to_string(&f.file).unwrap()).unwrap();
         assert_eq!(back, f.file);
     }
 
+    #[derive(Clone)]
+    struct Shared(Arc<Mutex<Fake>>);
+    impl Power for Shared {
+        fn scheme(&mut self) -> Option<String> { self.0.lock().unwrap().scheme() }
+        fn exists(&mut self, s: &str) -> bool { self.0.lock().unwrap().exists(s) }
+        fn activate(&mut self, s: &str) -> Res<()> { self.0.lock().unwrap().activate(s) }
+        fn read(&mut self, s: &str, k: Knob) -> Option<u32> { self.0.lock().unwrap().read(s, k) }
+        fn write(&mut self, s: &str, k: Knob, v: u32) -> Res<()> { self.0.lock().unwrap().write(s, k, v) }
+        fn mode(&mut self) -> Option<String> { self.0.lock().unwrap().mode() }
+        fn set_mode(&mut self, m: &str) -> Res<()> { self.0.lock().unwrap().set_mode(m) }
+        fn gpus(&mut self) -> Vec<Gpu> { self.0.lock().unwrap().gpus() }
+        fn set_gpu(&mut self, id: &str, w: f32) -> Res<()> { self.0.lock().unwrap().set_gpu(id, w) }
+        fn load(&mut self) -> Res<Backup> { self.0.lock().unwrap().load() }
+        fn save(&mut self, b: &Backup) -> Res<()> { self.0.lock().unwrap().save(b) }
+    }
+
     #[test]
-    fn keeper_applies_the_last_wish_before_exit() {
-        #[derive(Clone)]
-        struct Shared(Arc<Mutex<Fake>>);
-        impl Power for Shared {
-            fn scheme(&mut self) -> Option<String> { self.0.lock().unwrap().scheme() }
-            fn exists(&mut self, s: &str) -> bool { self.0.lock().unwrap().exists(s) }
-            fn activate(&mut self, s: &str) -> Res<()> { self.0.lock().unwrap().activate(s) }
-            fn read(&mut self, s: &str, k: Knob) -> Option<u32> { self.0.lock().unwrap().read(s, k) }
-            fn write(&mut self, s: &str, k: Knob, v: u32) -> Res<()> { self.0.lock().unwrap().write(s, k, v) }
-            fn gpus(&mut self) -> Vec<Gpu> { self.0.lock().unwrap().gpus() }
-            fn set_gpu(&mut self, id: &str, w: f32) -> Res<()> { self.0.lock().unwrap().set_gpu(id, w) }
-            fn load(&mut self) -> Res<Backup> { self.0.lock().unwrap().load() }
-            fn save(&mut self, b: &Backup) -> Res<()> { self.0.lock().unwrap().save(b) }
-        }
+    fn keeper_applies_the_last_wish_and_cleans_up_on_exit() {
         let s = Shared(Arc::new(Mutex::new(fake())));
         let mut k = Keeper::start(s.clone(), |e| panic!("{e}"));
         k.want(Want { plan: Some("b".into()), eco: None });
         k.want(Want { plan: Some("b".into()), eco: Some(Eco::STRONG) });
-        k.finish(Duration::from_secs(5));
-        let f = s.0.lock().unwrap();
-        assert_eq!((f.now.as_str(), f.plans["b"][&Knob::CpuMax]), ("b", 70));
+        let t = Instant::now();
+        while s.0.lock().unwrap().plans["b"][&Knob::CpuMax] != 70 {
+            assert!(t.elapsed() < Duration::from_secs(5), "последнее пожелание не применилось");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        k.close().wait(Duration::from_secs(5));
+        let (f, clean) = (s.0.lock().unwrap(), fake());
+        assert_eq!((&f.now, &f.plans, &f.gpus), (&clean.now, &clean.plans, &clean.gpus));
+        assert!(f.file.is_empty());
+    }
+
+    #[test]
+    fn keeper_returns_home_when_preset_has_no_plan() {
+        let s = Shared(Arc::new(Mutex::new(fake())));
+        let mut k = Keeper::start(s.clone(), |e| panic!("{e}"));
+        for (plan, now) in [(Some("b"), "b"), (None, "a")] {
+            k.want(Want { plan: plan.map(Into::into), eco: None });
+            let t = Instant::now();
+            while s.0.lock().unwrap().now != now {
+                assert!(t.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_window_hears_the_shutdown() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let heard = Arc::new(Mutex::new(0));
+        let h = heard.clone();
+        on_session_end(move || *h.lock().unwrap() += 1);
+        let name: Vec<u16> = "TyagaSessionEnd\0".encode_utf16().collect();
+        let t = Instant::now();
+        let w = loop {
+            let w = unsafe { FindWindowW(name.as_ptr(), std::ptr::null()) };
+            if !w.is_null() {
+                break w;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "окно не появилось");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let send = |msg, w_: usize| unsafe { SendMessageW(w, msg, w_, 0) };
+        assert_eq!(send(WM_QUERYENDSESSION, 0), 1, "выключению не мешаем");
+        // Ноль значит, что выключение отменили.
+        send(WM_ENDSESSION, 0);
+        assert_eq!(*heard.lock().unwrap(), 0);
+        send(WM_ENDSESSION, 1);
+        send(WM_ENDSESSION, 1);
+        assert_eq!(*heard.lock().unwrap(), 1);
+    }
+
+    /// Настоящая запись в план. Только на одноразовой машине сборки: на живом ПК тест ничего не меняет.
+    #[cfg(windows)]
+    #[test]
+    fn real_plan_survives_a_round_trip() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return;
+        }
+        let mut hw = Real;
+        let plan = hw.scheme().expect("Windows не назвала план");
+        let look = |hw: &mut Real| (hw.scheme(), KNOBS.map(|k| hw.read(&plan, k)), hw.mode());
+        let was = look(&mut hw);
+        println!("до: {was:?}");
+        assert!(was.1[0].is_some());
+        apply(&mut hw, &mut None, Some(&Eco::STRONG)).unwrap();
+        let eco = look(&mut hw);
+        println!("экономия: {eco:?}");
+        assert_eq!(eco.1[0], Some(70.min(was.1[0].unwrap())));
+        apply(&mut hw, &mut Some(Go::Home), None).unwrap();
+        assert_eq!(look(&mut hw), was);
+        assert!(Backup::load().unwrap().is_empty());
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod sys;
 mod tray;
 mod ui;
 mod usage;
+mod wall;
 
 use config::Config;
 use eframe::egui;

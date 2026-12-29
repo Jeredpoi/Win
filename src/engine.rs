@@ -90,7 +90,7 @@ pub struct Live {
     /// Сколько замеров было всего.
     pub seq: u64,
     pub calibration: Option<Calibration>,
-    /// Проверка всех подряд: какой сейчас по счёту и сколько всего.
+    /// Проверяем всех подряд: какой по счёту сейчас и сколько всего.
     pub calib_queue: Option<(usize, usize)>,
     /// Кого сейчас раскручиваем, чтобы человек узнал его на слух.
     pub spinning: Option<String>,
@@ -99,11 +99,16 @@ pub struct Live {
     /// Расход энергии по дням и номер сегодняшнего дня.
     pub usage: Arc<Usage>,
     pub today: i64,
+    /// Оценка от розетки, если человек сверил датчики с ваттметром.
+    pub wall: Option<f32>,
+    /// ПК занят, и общая экономия отступила.
+    pub busy: bool,
 }
 
 pub enum Cmd {
     Kill { pid: u32, started: u64 },
     Calibrate(String),
+    /// Проверить все вентиляторы по очереди.
     CalibrateAll,
     CancelCalibration,
     /// На несколько секунд дать полный ход.
@@ -131,14 +136,56 @@ pub struct Engine {
 struct Calib {
     fan: String,
     step: usize,
-    since: Instant,
+    secs: f32,
     last: f32,
     rpm: Vec<(f32, f32)>,
+    /// Температура процессора в начале и сколько секунд подряд слишком жарко.
+    start: Option<f32>,
+    hot: f32,
 }
-const CALIB_STEPS: [f32; 10] = [100.0, 80.0, 60.0, 50.0, 40.0, 30.0, 25.0, 20.0, 10.0, 0.0];
+
+impl Calib {
+    fn new(fan: String) -> Self {
+        Self { fan, step: 0, secs: 0.0, last: -1.0, rpm: vec![], start: None, hot: 0.0 }
+    }
+}
+
+/// Проверка всех вентиляторов подряд.
+#[derive(Default)]
+struct Queue {
+    left: VecDeque<String>,
+    total: usize,
+    good: usize,
+    /// Имя и причина.
+    bad: Vec<(String, String)>,
+}
+
+/// Замершие датчики: библиотека при сбое драйвера молча отдаёт прошлые числа.
+#[derive(Default)]
+struct Frozen {
+    seen: Vec<f32>,
+    secs: f32,
+}
+
+impl Frozen {
+    /// Напряжение, частота и ватты процессора дрожат всегда. Если замерло всё сразу, это не показания, а память о них.
+    fn check(&mut self, f: &Frame, dt: f32) -> bool {
+        let cpu = || f.sensors.iter().filter(|s| s.hw_type == "Cpu" && s.kind != "Load");
+        let now: Vec<f32> = cpu().filter_map(|s| s.value).collect();
+        let lively = now.len() >= 3 && cpu().any(|s| s.kind == "Clock" || s.kind == "Power");
+        self.secs = if lively && now == self.seen { self.secs + dt } else { 0.0 };
+        self.seen = now;
+        self.secs > 30.0
+    }
+}
+
+/// Ниже 15% не проверяем: меньше 20% мы вентиляторам и так не даём, а стоящий кулер только греет.
+const CALIB_STEPS: [f32; 9] = [100.0, 80.0, 60.0, 50.0, 40.0, 30.0, 25.0, 20.0, 15.0];
 /// Сколько секунд ждать оборотов, прежде чем считать вентилятор вставшим.
 const STALL_AFTER: f32 = 10.0;
-const CALIB_WAIT: Duration = Duration::from_secs(4);
+/// Сколько секунд ждать на каждой ступени: самое меньшее и самое большее.
+const CALIB_WAIT: f32 = 4.0;
+const CALIB_LIMIT: f32 = 12.0;
 
 impl Engine {
     pub fn start(backend: Box<dyn Backend>, cfg: Config, persist: bool) -> Self {
@@ -168,12 +215,26 @@ impl Engine {
             uptime: 0,
             usage: Arc::default(),
             today: 0,
+            wall: None,
+            busy: false,
         };
         let shared = Arc::new(Mutex::new(Shared { cfg, live, note: None }));
         let (tx, rx) = channel();
         let e = Self { shared, tx, want_procs: Arc::default() };
+        if persist {
+            let me = e.clone();
+            energy::on_session_end(move || me.stop());
+        }
         let me = e.clone();
-        std::thread::Builder::new().name("engine".into()).spawn(move || Worker::new(me, backend, persist).run(rx)).unwrap();
+        std::thread::Builder::new().name("engine".into()).spawn(move || {
+            let dead = me.clone();
+            // Железо возвращает BIOS деструктор, а человеку надо сказать, что температуры на экране уже не живые.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Worker::new(me, backend, persist).run(rx))).is_err() {
+                let mut g = dead.lock();
+                g.live.link = Link::Failed("Внутренняя ошибка, вентиляторы отданы BIOS. Закройте «Тягу» и откройте снова.".into());
+                (g.live.inputs.cpu, g.live.inputs.gpu) = (None, None);
+            }
+        }).unwrap();
         e
     }
 
@@ -187,7 +248,7 @@ impl Engine {
     pub fn stop(&self) {
         let (tx, rx) = channel();
         self.send(Cmd::Stop(tx));
-        let _ = rx.recv_timeout(Duration::from_secs(7));
+        let _ = rx.recv_timeout(Duration::from_secs(10));
     }
 }
 
@@ -208,18 +269,28 @@ struct Worker {
     sent: HashMap<String, Option<f32>>,
     /// Секунды, которые плата показывает не ту скорость, что мы просили.
     ignored: HashMap<String, f32>,
+    /// Кого толкнули и на скольких процентах он тогда стоял.
+    nudged: HashMap<String, f32>,
+    /// Секунды с прошлого повтора указаний.
+    since_send: f32,
+    /// Сколько ещё секунд условия необычные и учиться на них нельзя.
+    odd: f32,
+    frozen: Frozen,
     /// Время с прошлого шага регулятора.
     since_step: f32,
     spin: Option<(String, Instant)>,
     calib: Option<Calib>,
-    queue: std::collections::VecDeque<String>,
-    queue_len: usize,
+    queue: Option<Queue>,
     last_frame: Option<Instant>,
     saved: Config,
     /// Питание меняет отдельный поток. В демо его нет.
     power: Option<energy::Keeper>,
     eco_apps: energy::Apps,
     usage: Usage,
+    meter: usage::Meter,
+    auto: energy::Auto,
+    /// Для какой своей экономии собраны спокойные замеры.
+    calm_of: energy::Eco,
     log: Option<std::fs::File>,
     tick: u64,
 }
@@ -249,16 +320,22 @@ impl Worker {
             stall: HashMap::new(),
             sent: HashMap::new(),
             ignored: HashMap::new(),
+            nudged: HashMap::new(),
+            since_send: 0.0,
+            odd: 0.0,
+            frozen: Frozen::default(),
             since_step: 0.0,
             spin: None,
             calib: None,
-            queue: Default::default(),
-            queue_len: 0,
+            queue: None,
             last_frame: None,
+            calm_of: saved.eco_custom,
             saved,
             power,
             eco_apps: Default::default(),
             usage: if persist { Usage::load() } else { Usage::demo(today) },
+            meter: Default::default(),
+            auto: Default::default(),
             log: None,
             tick: 0,
         }
@@ -275,10 +352,12 @@ impl Worker {
                         self.save();
                         self.save_memory();
                         self.save_usage();
-                        drop(self.hw);
+                        // План питания возвращается, пока помощник датчиков прощается с платой.
+                        let power = self.power.map(energy::Keeper::close);
                         self.eco_apps.release(energy::efficiency);
-                        if let Some(p) = self.power {
-                            p.finish(Duration::from_secs(2));
+                        drop(self.hw);
+                        if let Some(p) = power {
+                            p.wait(Duration::from_secs(3));
                         }
                         let _ = done.send(());
                         return;
@@ -294,6 +373,7 @@ impl Worker {
                 self.fans.clear();
                 self.sent.clear();
                 self.calib = None;
+                self.queue = None;
                 self.hw.restart();
             }
             let dt = last.elapsed().as_secs_f32().clamp(0.2, 3.0);
@@ -328,22 +408,23 @@ impl Worker {
                 self.note(if ok { format!("{name} завершён") } else { format!("Windows не дала завершить {name}") }, !ok);
             }
             Cmd::Calibrate(fan) => {
+                if self.calib.is_some() {
+                    return self.note("Проверка уже идёт, дождитесь конца", false);
+                }
                 // Помпу останавливать нельзя даже на секунды.
                 if self.e.lock().cfg.fans.get(&fan).is_none_or(|f| f.place == Place::Pump) {
                     return self.note("Помпу не настраиваем: ей нельзя останавливаться", true);
                 }
-                self.calib = Some(Calib { fan, step: 0, since: Instant::now(), last: -1.0, rpm: vec![] });
+                self.spin = None;
+                self.calib = Some(Calib::new(fan));
             }
-            Cmd::CalibrateAll => {
-                let mut v: Vec<String> = self.e.lock().cfg.fans.iter().filter(|(_, f)| f.seen && !matches!(f.place, Place::Pump | Place::Gpu)).map(|(id, _)| id.clone()).collect();
-                v.sort();
-                self.queue_len = v.len();
-                self.queue = v.into();
-            }
+            Cmd::CalibrateAll => self.calibrate_all(),
             Cmd::CancelCalibration => {
-                self.queue.clear();
-                self.calib = None;
+                self.queue = None;
+                self.end_calib();
             }
+            // Раскрутка испортила бы замер.
+            Cmd::Spin(_) if self.calib.is_some() => self.note("Сейчас идёт проверка, раскрутить можно после неё", false),
             Cmd::Spin(fan) => self.spin = Some((fan, Instant::now() + Duration::from_secs(7))),
             Cmd::RestartSensors => {
                 self.sent.clear();
@@ -501,10 +582,11 @@ impl Worker {
             let mut g = self.e.lock();
             g.live.link = link.clone();
             if let Some(f) = fresh {
+                let frozen = self.frozen.check(&f, self.since_step + dt);
                 for c in &f.controls {
                     g.cfg.meet(c);
                 }
-                g.live.inputs.cpu = f.cpu_temp();
+                g.live.inputs.cpu = f.cpu_temp().filter(|_| !frozen);
                 g.live.inputs.gpu = f.gpu_temp();
                 g.live.inputs.cpu_w = f.cpu_power();
                 g.live.inputs.gpu_w = f.gpu_power();
@@ -516,6 +598,8 @@ impl Worker {
             } else if stale {
                 g.live.inputs.cpu = None;
                 g.live.inputs.gpu = None;
+                g.live.inputs.cpu_w = None;
+                g.live.inputs.gpu_w = None;
             }
             g.cfg.clone()
         };
@@ -526,48 +610,64 @@ impl Worker {
 
         let (id, reason) = self.choose_preset(&cfg);
         let Some(preset) = cfg.preset(&id) else { return };
-        if let Some(p) = &mut self.power {
-            p.want(energy::Want { plan: preset.power_plan.clone(), eco: preset.eco.unwrap_or(cfg.eco).eco(cfg.eco_custom) });
-        }
-
-        let (frame, inputs) = {
+        let (frame, inputs, core) = {
             let g = self.e.lock();
-            (g.live.frame.clone(), g.live.inputs)
+            (g.live.frame.clone(), g.live.inputs, g.live.cores.iter().copied().fold(0.0, f32::max))
         };
-        let limits = cfg.limits.unwrap_or_else(|| Limits::for_cpu(&self.e.lock().live.info.cpu));
-        if self.calib.is_none()
-            && let Some(id) = self.queue.pop_front()
-        {
-            self.command(Cmd::Calibrate(id));
+        // Пока датчики молчат, игру не разглядеть: не замедляем.
+        let busy = self.auto.step(inputs.cpu_load, core, inputs.gpu_load, dt) || stale;
+        if let Some(p) = &mut self.power {
+            p.want(energy::Want { plan: preset.power_plan.clone(), eco: energy::wish(preset.eco, cfg.eco, cfg.eco_custom, cfg.eco_auto, busy) });
         }
-        let calib = self.calibrate(&frame, &inputs, limits, stale);
+        let eco_mode = preset.eco.unwrap_or(cfg.eco);
+        if cfg.eco_custom != self.calm_of {
+            // Своя экономия стала другой, прежние замеры к ней не относятся.
+            self.usage.calm.remove(&energy::EcoMode::Custom);
+            self.calm_of = cfg.eco_custom;
+        }
+        let limits = cfg.limits.unwrap_or_else(|| Limits::for_cpu(&self.e.lock().live.info.cpu));
         let bios_lost = self.hw.bios_lost();
         let dt = (self.since_step + dt).min(3.0);
+        let calib = self.calibrate(&frame, &inputs, limits, got.then_some(dt), stale);
         self.since_step = if got || stale { 0.0 } else { dt };
         if self.running_preset != id {
             // У нового пресета своя цель и своя память, старые накопления только помешают.
-            self.fans.clear();
+            self.fans.values_mut().for_each(|s| *s = s.moved());
             self.running_preset = id.clone();
         }
         self.spin.take_if(|s| Instant::now() > s.1);
         let mut critical = false;
         let mut why = HashMap::new();
         let mut stalled = vec![];
-        let mut smart = preset.smart;
-        let mut scratch = Learned::default();
         let helping = self.stall.values().any(|s| *s > STALL_AFTER);
-        if helping {
-            // Один вентилятор встал: остальные забирают его работу.
-            smart.target -= 4.0;
+        // После раскрутки и проверки железо ещё полминуты остывает или греется не само по себе.
+        self.odd = if helping || calib.is_some() || self.spin.is_some() { 40.0 } else { (self.odd - dt).max(0.0) };
+        self.since_send += dt;
+        // Раз в 10 секунд повторяем: после сна плата забывает указания.
+        let again = (got || stale) && self.since_send >= 10.0;
+        if again {
+            self.since_send = 0.0;
         }
         if got || stale {
             for c in &frame.controls {
                 let Some(fan) = cfg.fans.get(&c.id) else { continue };
                 let st = self.fans.entry(c.id.clone()).or_default();
                 let mode = if stale { &Mode::Bios } else { preset.mode(&c.id) };
-                // Пока помогаем вставшему соседу, условия ненормальные: такому не учимся.
-                let mem = if helping { &mut scratch } else { self.memory.entry(format!("{id}|{}", c.id)).or_default() };
-                let mut want = st.step(mode, mem, &Ctx { smart: &smart, fan, inp: &inputs, frame: &frame, limits, dt });
+                let mem = self.memory.entry(format!("{id}|{}", c.id)).or_default();
+                let testing = calib.as_ref().is_some_and(|x| x.0 == c.id);
+                let spinning = self.spin.as_ref().is_some_and(|s| s.0 == c.id);
+                let ctx = Ctx {
+                    smart: &preset.smart,
+                    fan,
+                    inp: &inputs,
+                    frame: &frame,
+                    limits,
+                    dt,
+                    help: helping,
+                    learn: self.odd == 0.0,
+                    taken: testing || spinning,
+                };
+                let mut want = st.step(mode, mem, &ctx);
                 critical |= st.panicking();
                 let mut reason = st.why;
                 if bios_lost && want.is_none() && !c.is_gpu() {
@@ -586,32 +686,39 @@ impl Worker {
                 let should_spin = want.is_some_and(|w| w > 0.0) && fan.seen && !c.is_gpu() && calib.is_none();
                 let t = self.stall.entry(c.id.clone()).or_default();
                 *t = if should_spin && c.rpm == Some(0.0) { *t + dt } else { 0.0 };
-                if *t > STALL_AFTER
-                    && let Some(w) = want.filter(|w| *w < 50.0)
+                if !should_spin {
+                    self.nudged.remove(&c.id);
+                } else if *t > STALL_AFTER {
+                    let w = want.unwrap_or(0.0);
+                    if w < 50.0 && !self.nudged.contains_key(&c.id) {
+                        // Может, просто мало дали: толкаем и смотрим, поедет ли.
+                        self.nudged.insert(c.id.clone(), w);
+                        *t = 0.0;
+                        st.kick(4.0);
+                    } else {
+                        stalled.push(c.id.clone());
+                        // Раз в полминуты пробуем столкнуть полным напряжением.
+                        if *t % 30.0 < 4.0 {
+                            want = Some(100.0);
+                        }
+                    }
+                } else if c.rpm.is_some_and(|r| r > 50.0)
+                    && let Some(w) = self.nudged.remove(&c.id)
                 {
-                    // Просто мало дали: запоминаем настоящий минимум и толкаем.
-                    *t = 0.0;
-                    st.kick(4.0);
+                    // Поехал: значит, на прежних процентах он крутиться не может. Запоминаем настоящий минимум.
                     let min = (w + 6.0).round();
                     let mut g = self.e.lock();
                     if let Some(f) = g.cfg.fans.get_mut(&c.id) {
-                        f.min = min;
+                        f.min = f.min.max(min);
                         let text = format!("«{}» не крутился на {w:.0}%, поднял ему минимум до {min:.0}%", f.label);
                         g.note = Some((text, false));
                     }
-                } else if *t > STALL_AFTER {
-                    stalled.push(c.id.clone());
-                    // Раз в полминуты пробуем столкнуть полным напряжением.
-                    if *t % 30.0 < 4.0 {
-                        want = Some(100.0);
-                    }
                 }
-                if self.spin.as_ref().is_some_and(|s| s.0 == c.id) {
+                if spinning {
                     want = Some(100.0);
                 }
-                if let Some((id, pct)) = &calib
-                    && *id == c.id
-                {
+                // Перегрев важнее проверки.
+                if let Some((_, pct)) = calib.as_ref().filter(|_| testing && !st.panicking()) {
                     want = Some(*pct);
                 }
                 let prev = self.sent.get(&c.id).copied().unwrap_or(None);
@@ -619,8 +726,7 @@ impl Worker {
                     (Some(a), Some(b)) => (a - b).abs() >= 0.5,
                     (a, b) => a.is_some() != b.is_some(),
                 };
-                // Раз в 10 секунд повторяем: после сна плата забывает указания.
-                if changed || (want.is_some() && self.tick % 10 == 0) {
+                if changed || (want.is_some() && again) {
                     self.hw.set(&c.id, want);
                     self.sent.insert(c.id.clone(), want);
                 }
@@ -632,8 +738,14 @@ impl Worker {
             watts: inputs.cpu_w.zip(inputs.gpu_w).map(|(a, b)| a + b).or(inputs.cpu_w).or(inputs.gpu_w),
         };
         let today = usage::day_of(&sys::stamp()).unwrap_or(0);
-        if !stale && let Some(w) = sample.watts {
-            self.usage.add(today, w, dt);
+        let wall = crate::wall::estimate(&cfg.outlet, inputs.cpu_w, inputs.gpu_w);
+        // Считаем только свежие показания и настоящее время между ними.
+        if got && let Some(w) = sample.watts {
+            let secs = self.meter.step(Instant::now());
+            self.usage.add(today, w, wall, secs);
+            if self.persist && inputs.cpu_w.is_some() && self.auto.calm() {
+                self.usage.add_calm(eco_mode, w, secs);
+            }
         }
         if let Some(f) = &mut self.log {
             use std::io::Write;
@@ -654,8 +766,10 @@ impl Worker {
         live.seq += 1;
         live.usage = Arc::new(self.usage.clone());
         live.today = today;
+        live.busy = busy;
+        live.wall = wall;
         live.spinning = self.spin.as_ref().map(|s| s.0.clone());
-        live.calib_queue = (self.queue_len > 0 && (self.calib.is_some() || !self.queue.is_empty())).then(|| ((self.queue_len - self.queue.len()).max(1), self.queue_len));
+        live.calib_queue = self.queue.as_ref().map(|q| (q.total - q.left.len(), q.total));
         live.calibration = self.calib.as_ref().map(|c| Calibration { fan: c.fan.clone(), progress: c.step as f32 / CALIB_STEPS.len() as f32 });
         live.history.push_back(sample);
         while live.history.len() > HISTORY {
@@ -663,53 +777,156 @@ impl Worker {
         }
     }
 
+    /// Ставит в очередь всех, кого можно проверять. Кулер процессора последним: к этому времени остальные уже настроены.
+    fn calibrate_all(&mut self) {
+        if self.queue.is_some() {
+            return;
+        }
+        let mut list: Vec<(u8, String)> = {
+            let g = self.e.lock();
+            let rank = |p| match p {
+                Place::Gpu => 1,
+                Place::Cpu => 2,
+                _ => 0,
+            };
+            let fans = g.live.frame.controls.iter().filter_map(|c| g.cfg.fans.get(&c.id).map(|f| (c, f)));
+            fans.filter(|(_, f)| f.seen && f.place != Place::Pump).map(|(c, f)| (rank(f.place), c.id.clone())).collect()
+        };
+        list.sort_by_key(|x| x.0);
+        if list.is_empty() {
+            return self.note("Проверять некого: не видно ни одного вентилятора с оборотами", true);
+        }
+        self.end_calib();
+        self.spin = None;
+        self.queue = Some(Queue { total: list.len(), left: list.into_iter().map(|x| x.1).collect(), ..Queue::default() });
+        self.next_calib();
+    }
+
+    fn next_calib(&mut self) {
+        let Some(q) = &mut self.queue else { return };
+        if let Some(fan) = q.left.pop_front() {
+            self.calib = Some(Calib::new(fan));
+            return;
+        }
+        let Queue { total, good, bad, .. } = self.queue.take().unwrap();
+        let text = if bad.is_empty() {
+            format!("Готово, проверены все вентиляторы: {good}")
+        } else {
+            let why: Vec<String> = bad.iter().map(|(n, w)| format!("«{n}»: {w}")).collect();
+            format!("Проверено {good} из {total}. Не вышло: {}", why.join("; "))
+        };
+        self.note(text, !bad.is_empty());
+    }
+
+    /// Проверяемый вентилятор мог остановиться: возвращаем его регулятору с толчком.
+    fn end_calib(&mut self) {
+        if let Some(c) = self.calib.take() {
+            self.fans.entry(c.fan).or_default().kick(3.0);
+        }
+    }
+
+    /// Итог по одному вентилятору: в очереди копим, иначе говорим сразу.
+    fn done_calib(&mut self, name: String, result: Result<String, &str>) {
+        self.end_calib();
+        match (&mut self.queue, result) {
+            (Some(q), Ok(_)) => q.good += 1,
+            (Some(q), Err(e)) => q.bad.push((name, e.into())),
+            (None, Ok(text)) => return self.note(text, false),
+            (None, Err(e)) => return self.note(format!("«{name}» проверить не вышло: {e}"), true),
+        }
+        self.next_calib();
+    }
+
+    /// Условия опасные: бросаем всё, вентиляторы возвращаются к обычной работе.
+    fn halt_calib(&mut self, why: &str) {
+        self.end_calib();
+        let tail = self.queue.take().map(|q| format!(" Успел проверить {} из {}.", q.good, q.total)).unwrap_or_default();
+        self.note(format!("Проверка остановлена: {why}.{tail}"), true);
+    }
+
     /// Сбрасывает обороты ступенями и запоминает, где вентилятор ещё крутится.
-    fn calibrate(&mut self, frame: &Frame, inp: &Inputs, l: Limits, stale: bool) -> Option<(String, f32)> {
+    fn calibrate(&mut self, frame: &Frame, inp: &Inputs, l: Limits, dt: Option<f32>, stale: bool) -> Option<(String, f32)> {
+        let id = self.calib.as_ref()?.fan.clone();
+        let (fan, near_cpu) = {
+            let g = self.e.lock();
+            let f = g.cfg.fans.get(&id).cloned();
+            // Плата не подписала разъёмы: кулером процессора может оказаться любой.
+            let maybe = f.as_ref().is_some_and(|f| f.place == Place::Cpu) || g.cfg.cpu_fan_suspects().contains(&id);
+            (f, maybe)
+        };
+        let gpu = fan.as_ref().is_some_and(|f| f.place == Place::Gpu);
+        if stale || inp.cpu.is_none() || (gpu && inp.gpu.is_none()) {
+            self.halt_calib("не видно температуру");
+            return None;
+        }
+        let name = fan.as_ref().map_or_else(|| id.clone(), |f| f.label.clone());
+        let ctl = frame.controls.iter().find(|x| x.id == id);
+        let (Some(fan), Some(ctl)) = (fan, ctl) else {
+            self.done_calib(name, Err("он пропал"));
+            return None;
+        };
+        if fan.place == Place::Pump {
+            self.done_calib(name, Err("это помпа, ей нельзя останавливаться"));
+            return None;
+        }
+        // Драйвер карты меньше 30% не принимает, спрашивать ниже бесполезно.
+        let steps = CALIB_STEPS.iter().filter(|s| !gpu || **s >= 30.0).count();
         let c = self.calib.as_mut()?;
-        let hot = inp.cpu.is_some_and(|t| t > l.cpu - 12.0) || inp.gpu.is_some_and(|t| t > l.gpu - 12.0);
-        let blind = stale || inp.cpu.is_none();
-        let ctl = frame.controls.iter().find(|x| x.id == c.fan);
-        if hot || blind || ctl.is_none() {
-            self.calib = None;
-            self.note(if blind { "Проверка прервана: не видно температуру процессора" } else if hot { "Проверка прервана: железо слишком горячее" } else { "Вентилятор пропал, проверка прервана" }, true);
+        // Нет свежих показаний: ждём.
+        let Some(dt) = dt else { return Some((id, CALIB_STEPS[c.step])) };
+        let start = *c.start.get_or_insert(inp.cpu.unwrap_or(0.0));
+        let spare = if near_cpu { 20.0 } else { 12.0 };
+        let over = |edge: f32| inp.cpu.is_some_and(|t| t > l.cpu - edge) || inp.gpu.is_some_and(|t| t > l.gpu - edge.min(12.0));
+        let rising = near_cpu && inp.cpu.is_some_and(|t| t > start.max(45.0) + 18.0);
+        // Одиночный всплеск датчика терпим, а у самого предела не ждём.
+        c.hot = if over(spare) || rising { c.hot + 1.0 } else { 0.0 };
+        if c.hot >= 3.0 || over(6.0) {
+            self.halt_calib("железо слишком горячее, закройте тяжёлые программы и повторите");
             return None;
         }
         // Большой вентилятор долго выбегает: ждём, пока обороты перестанут меняться.
-        let rpm = ctl.and_then(|x| x.rpm).unwrap_or(0.0);
+        let rpm = ctl.rpm.unwrap_or(0.0);
         let calm = (rpm - c.last).abs() <= 15.0 + rpm * 0.02;
         c.last = rpm;
-        if c.since.elapsed() >= CALIB_WAIT && (calm || c.since.elapsed() >= CALIB_WAIT * 3) {
+        // Стоявшему вентилятору карты на раскачку нужно время, сразу его не хороним.
+        let ready = calm && (c.step > 0 || rpm > 100.0);
+        c.secs += dt;
+        if c.secs >= CALIB_LIMIT || (ready && c.secs >= CALIB_WAIT) {
             c.rpm.push((CALIB_STEPS[c.step], rpm));
             c.step += 1;
-            c.since = Instant::now();
+            c.secs = 0.0;
         }
-        if c.step < CALIB_STEPS.len() {
-            return Some((c.fan.clone(), CALIB_STEPS[c.step]));
+        // Встал: ниже спрашивать незачем.
+        let stood = c.rpm.last().is_some_and(|x| x.1 <= 100.0);
+        if c.step < steps && !stood {
+            return Some((id, CALIB_STEPS[c.step]));
         }
-        let done = self.calib.take()?;
-        let top = done.rpm[0].1;
-        if top < 100.0 {
-            self.note("Обороты не читаются: проверьте, подключён ли вентилятор", true);
+        let rpm = std::mem::take(&mut c.rpm);
+        let (top, end) = (rpm[0].1, rpm[rpm.len() - 1].1);
+        if top <= 100.0 {
+            self.done_calib(name, Err(if gpu { "драйвер не даёт им управлять" } else { "оборотов не видно, проверьте провод" }));
             return None;
         }
-        // Наименьшая ступень, выше которой вентилятор ни разу не остановился, плюс запас на пуск.
-        let low = done.rpm.iter().take_while(|(_, r)| *r > 100.0).last().map_or(100.0, |x| x.0);
-        let min = if low == 0.0 { 0.0 } else { (low + 4.0).min(100.0) };
-        let mut g = self.e.lock();
-        if let Some(f) = g.cfg.fans.get_mut(&done.fan) {
+        if end > top * 0.9 {
+            let why = if gpu { "драйвер не даёт им управлять" } else { "обороты не меняются, посмотрите в BIOS режим разъёма: PWM или DC" };
+            self.done_calib(name, Err(why));
+            return None;
+        }
+        // Наименьшая ступень, на которой вентилятор ещё крутился, плюс запас на пуск.
+        let low = rpm.iter().take_while(|x| x.1 > 100.0).last().map_or(100.0, |x| x.0);
+        let min = if gpu { low } else { (low + 4.0).clamp(20.0, 100.0) };
+        if let Some(f) = self.e.lock().cfg.fans.get_mut(&id) {
             f.min = min;
             f.max_rpm = Some(top);
             f.seen = true;
-            let text = format!("{}: крутится от {:.0}%, на полном ходу {:.0} об/мин", f.label, min, top);
-            g.note = Some((text, false));
         }
+        self.done_calib(name.clone(), Ok(format!("{name}: крутится от {min:.0}%, на полном ходу {top:.0} об/мин")));
         None
     }
 
     fn save_memory(&mut self) {
         if self.persist && self.memory != self.memory_saved {
-            let path = Config::dir().join("learned.json");
-            if serde_json::to_vec(&self.memory).is_ok_and(|b| std::fs::write(path, b).is_ok()) {
+            if serde_json::to_vec(&self.memory).is_ok_and(|b| crate::config::write_whole(&Config::dir().join("learned.json"), &b).is_ok()) {
                 self.memory_saved = self.memory.clone();
             }
         }
@@ -730,5 +947,277 @@ impl Worker {
                 Err(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw::{Control, Sensor};
+
+    /// Железо, которым управляет тест: вентиляторы слушаются сразу.
+    struct Rig {
+        fans: Vec<(&'static str, f32, f32)>,
+        set: HashMap<String, Option<f32>>,
+        cpu: Option<f32>,
+        gpu: f32,
+        log: Vec<String>,
+        restarts: usize,
+        lost: bool,
+    }
+    #[derive(Clone)]
+    struct Hw(Arc<Mutex<Rig>>);
+
+    impl Backend for Hw {
+        fn poll(&mut self) -> Option<Frame> {
+            let r = self.0.lock().unwrap();
+            let t = |name: &str, ty: &str, v| Sensor { name: name.into(), hw: ty.into(), hw_type: ty.into(), kind: "Temperature".into(), value: v, ..Default::default() };
+            let controls = r
+                .fans
+                .iter()
+                .map(|(id, stop, max)| {
+                    let gpu = id.starts_with("gpu");
+                    let pct = r.set.get(*id).copied().flatten().map(|p| if gpu { p.max(30.0) } else { p });
+                    let pct = pct.unwrap_or(if gpu { 0.0 } else { 45.0 });
+                    let ty = if gpu { "GpuNvidia" } else { "SuperIO" };
+                    let rpm = if pct < *stop { 0.0 } else if *stop < 0.0 { *max } else { max * pct / 100.0 };
+                    Control { id: id.to_string(), name: "Fan #1".into(), hw: ty.into(), hw_type: ty.into(), value: Some(pct), rpm: Some(rpm) }
+                })
+                .collect();
+            Some(Frame { driver: true, sensors: vec![t("CPU Package", "Cpu", r.cpu), t("GPU Core", "GpuNvidia", Some(r.gpu))], controls, ..Default::default() })
+        }
+        fn set(&mut self, id: &str, percent: Option<f32>) {
+            let mut r = self.0.lock().unwrap();
+            r.log.push(format!("{id} {percent:?}"));
+            r.set.insert(id.into(), percent);
+        }
+        fn link(&self) -> Link {
+            Link::Ok
+        }
+        fn bios_lost(&self) -> bool {
+            self.0.lock().unwrap().lost
+        }
+        fn restart(&mut self) {
+            self.0.lock().unwrap().restarts += 1;
+        }
+    }
+
+    /// Движок без часов: каждый шаг теста это секунда.
+    fn bench(fans: &[(&'static str, f32, f32)], preset: &str) -> (Worker, Hw) {
+        let rig = Rig { fans: fans.to_vec(), set: HashMap::new(), cpu: Some(45.0), gpu: 38.0, log: vec![], restarts: 0, lost: false };
+        let hw = Hw(Arc::new(Mutex::new(rig)));
+        let live = Engine::start(Box::new(hw.clone()), Config::default(), false).lock().live.clone();
+        let (tx, _) = channel();
+        let cfg = Config { active: preset.into(), limits: Some(Limits { cpu: 90.0, gpu: 86.0 }), ..Config::default() };
+        let e = Engine { shared: Arc::new(Mutex::new(Shared { cfg, live, note: None })), tx, want_procs: Arc::default() };
+        let mut w = Worker::new(e, Box::new(hw.clone()), false);
+        w.sys = None;
+        w.hardware(1.0);
+        hw.0.lock().unwrap().set.clear();
+        hw.0.lock().unwrap().log.clear();
+        w.sent.clear();
+        (w, hw)
+    }
+    fn go(w: &mut Worker, n: usize) {
+        for _ in 0..n {
+            w.hardware(1.0);
+            w.tick += 1;
+        }
+    }
+    fn now(hw: &Hw, id: &str) -> Option<f32> {
+        hw.0.lock().unwrap().set.get(id).copied().flatten()
+    }
+    fn note(w: &Worker) -> String {
+        w.e.lock().note.take().map(|n| n.0).unwrap_or_default()
+    }
+    /// Гоняем до конца проверки и записываем, кого и в каком порядке проверяли.
+    fn finish(w: &mut Worker) -> Vec<(usize, usize, String)> {
+        let mut seen = vec![];
+        for _ in 0..500 {
+            go(w, 1);
+            let live = w.e.lock().live.clone();
+            let Some(c) = live.calibration else { return seen };
+            let (at, all) = live.calib_queue.unwrap_or((0, 0));
+            if seen.last().is_none_or(|x: &(usize, usize, String)| x.2 != c.fan) {
+                seen.push((at, all, c.fan));
+            }
+        }
+        panic!("проверка не кончается");
+    }
+
+    const BOX: [(&str, f32, f32); 6] = [("a", 18.0, 1500.0), ("cpu", 10.0, 1800.0), ("empty", 200.0, 0.0), ("gpu1", 0.0, 3000.0), ("pump", 0.0, 2800.0), ("z", 27.0, 1200.0)];
+    fn places(w: &Worker) {
+        let mut g = w.e.lock();
+        for (id, p) in [("cpu", Place::Cpu), ("pump", Place::Pump), ("a", Place::Front), ("z", Place::Rear)] {
+            g.cfg.fans.get_mut(id).unwrap().place = p;
+        }
+    }
+
+    #[test]
+    fn spin_returns_the_fan_to_bios() {
+        let (mut w, hw) = bench(&[("a", 10.0, 1500.0), ("b", 10.0, 1500.0)], "bios");
+        go(&mut w, 2);
+        assert!(hw.0.lock().unwrap().log.is_empty(), "до выбора пресета железо не трогаем");
+        w.command(Cmd::Spin("a".into()));
+        go(&mut w, 3);
+        assert_eq!((now(&hw, "a"), now(&hw, "b")), (Some(100.0), None));
+        w.spin.as_mut().unwrap().1 = Instant::now() - Duration::from_millis(1);
+        go(&mut w, 1);
+        assert_eq!(now(&hw, "a"), None);
+        assert_eq!(hw.0.lock().unwrap().log.last().unwrap(), "a None");
+    }
+
+    #[test]
+    fn spin_and_check_do_not_mix_and_teach_nothing() {
+        let (mut w, hw) = bench(&BOX, "balance");
+        places(&w);
+        w.command(Cmd::Spin("a".into()));
+        go(&mut w, 5);
+        assert_eq!(now(&hw, "a"), Some(100.0));
+        assert!(w.odd > 0.0);
+        w.command(Cmd::Calibrate("a".into()));
+        assert!(w.spin.is_none());
+        w.command(Cmd::Spin("z".into()));
+        assert!(w.spin.is_none() && note(&w).contains("идёт проверка"));
+        finish(&mut w);
+        assert!(w.memory.values().all(|m| m.known() == 0));
+        go(&mut w, 100);
+        assert!(w.memory.values().any(|m| m.known() > 0));
+    }
+
+    #[test]
+    fn check_finds_the_minimum_and_pushes_the_fan_back() {
+        let (mut w, hw) = bench(&BOX, "balance");
+        places(&w);
+        w.command(Cmd::Calibrate("z".into()));
+        finish(&mut w);
+        let z = w.e.lock().cfg.fans["z"].clone();
+        assert_eq!((z.min, z.max_rpm), (34.0, Some(1200.0)));
+        assert!(note(&w).contains("крутится от 34%"));
+        // Проверка его остановила: сначала толчок, потом обычные обороты.
+        assert_eq!(now(&hw, "z"), Some(60.0));
+        go(&mut w, 5);
+        assert_eq!(now(&hw, "z"), Some(34.0));
+        assert!(!hw.0.lock().unwrap().log.iter().any(|l| l.contains("Some(0.0)")));
+    }
+
+    #[test]
+    fn check_all_goes_one_by_one_with_cpu_last() {
+        let (mut w, hw) = bench(&BOX, "bios");
+        places(&w);
+        w.command(Cmd::CalibrateAll);
+        let order = finish(&mut w);
+        let want = [(1, 4, "a"), (2, 4, "z"), (3, 4, "gpu1"), (4, 4, "cpu")].map(|(a, b, c)| (a, b, c.to_string()));
+        assert_eq!(order, want);
+        assert_eq!(note(&w), "Готово, проверены все вентиляторы: 4");
+        go(&mut w, 4);
+        let g = w.e.lock();
+        assert_eq!(["a", "z", "gpu1", "cpu"].map(|f| g.cfg.fans[f].min), [24.0, 34.0, 30.0, 20.0]);
+        assert!(g.cfg.fans["pump"].max_rpm.is_none() && g.cfg.fans["empty"].max_rpm.is_none());
+        assert!(g.live.calib_queue.is_none());
+        assert!(hw.0.lock().unwrap().set.values().all(|v| v.is_none()), "после проверки снова BIOS");
+        assert!(!hw.0.lock().unwrap().log.iter().any(|l| l.starts_with("pump") || l.starts_with("empty")));
+    }
+
+    #[test]
+    fn one_failure_does_not_stop_the_queue() {
+        let (mut w, hw) = bench(&[("a", 18.0, 1500.0), ("deaf", -1.0, 900.0), ("gone", 18.0, 900.0), ("b", 18.0, 900.0)], "balance");
+        w.command(Cmd::CalibrateAll);
+        hw.0.lock().unwrap().fans[2].2 = 0.0;
+        assert_eq!(finish(&mut w).len(), 4);
+        let n = note(&w);
+        assert!(n.starts_with("Проверено 2 из 4. Не вышло:") && n.contains("PWM или DC") && n.contains("оборотов не видно"), "{n}");
+    }
+
+    #[test]
+    fn heat_blindness_and_cancel_stop_the_whole_queue() {
+        for case in 0..3 {
+            let (mut w, hw) = bench(&BOX, "bios");
+            places(&w);
+            w.command(Cmd::CalibrateAll);
+            go(&mut w, 40);
+            assert_eq!(w.e.lock().live.calib_queue, Some((2, 4)));
+            match case {
+                0 => hw.0.lock().unwrap().cpu = Some(85.0),
+                1 => hw.0.lock().unwrap().cpu = None,
+                _ => w.command(Cmd::CancelCalibration),
+            }
+            go(&mut w, 2);
+            let g = w.e.lock();
+            assert!(g.live.calibration.is_none() && g.live.calib_queue.is_none(), "{case}");
+            drop(g);
+            assert_eq!(note(&w).contains("Успел проверить 1 из 4"), case < 2);
+            go(&mut w, 2);
+            assert!(hw.0.lock().unwrap().set.values().all(|v| v.is_none()), "{case}");
+        }
+    }
+
+    #[test]
+    fn unnamed_board_is_checked_as_if_any_fan_cools_the_cpu() {
+        let (mut w, hw) = bench(&[("a", 10.0, 1500.0), ("b", 10.0, 1500.0)], "balance");
+        w.command(Cmd::Calibrate("a".into()));
+        // 72 градуса при пределе 90: корпусному можно, а возможному кулеру нет.
+        hw.0.lock().unwrap().cpu = Some(72.0);
+        go(&mut w, 5);
+        assert!(w.calib.is_none() && note(&w).contains("слишком горячее"));
+        w.e.lock().cfg.set_cpu_fan("b");
+        w.command(Cmd::Calibrate("a".into()));
+        go(&mut w, 5);
+        assert!(w.calib.is_some());
+    }
+
+    #[test]
+    fn lost_bios_keeps_board_fans_safe() {
+        let (mut w, hw) = bench(&BOX, "bios");
+        hw.0.lock().unwrap().lost = true;
+        go(&mut w, 1);
+        assert_eq!((now(&hw, "a"), now(&hw, "gpu1")), (Some(60.0), None));
+        assert_eq!(w.e.lock().live.why["a"].0, Why::NoBios);
+    }
+
+    #[test]
+    fn unplugged_fan_does_not_raise_its_minimum() {
+        let (mut w, hw) = bench(&[("a", 10.0, 1500.0), ("b", 10.0, 1500.0)], "balance");
+        go(&mut w, 2);
+        hw.0.lock().unwrap().fans[0].1 = 200.0;
+        go(&mut w, 60);
+        assert_eq!(w.e.lock().cfg.fans["a"].min, 0.0);
+        assert_eq!(w.e.lock().live.stalled, ["a"]);
+        // А этот просто не тянет на малых оборотах: после толчка крутится, минимум подняли.
+        hw.0.lock().unwrap().fans[1].1 = 29.0;
+        go(&mut w, 60);
+        assert!(w.e.lock().cfg.fans["b"].min >= 31.0);
+        assert_eq!(w.e.lock().live.stalled, ["a"]);
+    }
+
+    /// Человек нажал «Его больше нет»: ни предупреждения, ни помощи соседей. Вернул, и вентилятор появился сам.
+    #[test]
+    fn removed_fan_is_forgotten_until_it_spins_again() {
+        let (mut w, hw) = bench(&[("a", 10.0, 1500.0), ("b", 10.0, 1500.0)], "balance");
+        go(&mut w, 2);
+        hw.0.lock().unwrap().fans[0].1 = 200.0;
+        go(&mut w, 60);
+        assert_eq!(w.e.lock().live.stalled, ["a"]);
+        w.e.lock().cfg.fans.get_mut("a").unwrap().seen = false;
+        go(&mut w, 60);
+        assert!(w.e.lock().live.stalled.is_empty());
+        assert!(w.stall.values().all(|s| *s == 0.0) && !w.e.lock().cfg.fans["a"].seen);
+        hw.0.lock().unwrap().fans[0].1 = 10.0;
+        go(&mut w, 5);
+        assert!(w.e.lock().cfg.fans["a"].seen);
+    }
+
+    #[test]
+    fn dead_driver_is_noticed_by_frozen_numbers() {
+        let s = |kind: &str, v| Sensor { hw_type: "Cpu".into(), kind: kind.into(), value: Some(v), ..Default::default() };
+        let mut f = Frame { sensors: vec![s("Temperature", 41.0), s("Clock", 4400.0), s("Power", 31.2)], ..Default::default() };
+        let mut z = Frozen::default();
+        assert!((0..30).all(|_| !z.check(&f, 1.0)));
+        f.sensors[2].value = Some(31.3);
+        assert!((0..30).all(|_| !z.check(&f, 1.0)));
+        assert!((0..5).any(|_| z.check(&f, 1.0)));
+        // Без ватт и частот судить не по чему.
+        f.sensors.truncate(1);
+        assert!((0..90).all(|_| !z.check(&f, 1.0)));
     }
 }

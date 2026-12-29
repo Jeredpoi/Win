@@ -170,10 +170,10 @@ impl App {
         }
     }
 
-    /// Кого проверяем: помпе останавливаться нельзя, а видеокарта ниже 30% всё равно не пустит.
+    /// Кого проверит движок: всех, кроме помпы, ей останавливаться нельзя.
     fn to_check(&self) -> Vec<String> {
-        let ok = |id: &str| self.cfg.fans.get(id).is_some_and(|f| f.seen && !matches!(f.place, Place::Pump | Place::Gpu));
-        self.live.frame.controls.iter().filter(|c| !c.is_gpu() && ok(&c.id)).map(|c| c.id.clone()).collect()
+        let ok = |id: &str| self.cfg.fans.get(id).is_some_and(|f| f.seen && f.place != Place::Pump);
+        self.live.frame.controls.iter().filter(|c| ok(&c.id)).map(|c| c.id.clone()).collect()
     }
 
     fn ask_check_all(&mut self) {
@@ -218,6 +218,10 @@ impl App {
         hint(ui, if all { "Медленнее этого «Тяга» их не крутит, поэтому в тихом режиме они не заглохнут." } else { "Остальные можно проверить позже, раздел «Проверка вентиляторов» ниже. Если было жарко, дайте ПК остыть." });
         if ui.button("Понятно").clicked() {
             self.cooling.checked.clear();
+            // Кто не проверился сейчас, тот ждёт в своём разделе, а не напоминает о себе.
+            if !self.cfg.skipped.iter().any(|x| x == "check") {
+                self.cfg.skipped.push("check".into());
+            }
         }
     }
 
@@ -287,7 +291,54 @@ impl App {
 
     // ---- Выбранный вентилятор
 
+    /// Все вентиляторы и их скорость. Нажал и настраиваешь.
+    fn fan_list(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
+        let list: Vec<_> = self.live.frame.controls.iter().filter(|c| self.cfg.fans.get(&c.id).is_some_and(|f| f.seen)).cloned().collect();
+        if list.is_empty() {
+            return;
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for c in list {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                let r = ui.interact(rect, Id::unique(("row", &c.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let on = self.cooling.selected.as_ref() == Some(&c.id);
+                let label = &self.cfg.fans[&c.id].label;
+                r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, label));
+                if on || r.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, if on { p.panel } else { p.panel.gamma_multiply(0.5) });
+                }
+                if on {
+                    ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(4.0, rect.height())), 2.0, p.signal);
+                }
+                if r.has_focus() {
+                    ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, p.ink), StrokeKind::Inside);
+                }
+                let stuck = self.live.stalled.contains(&c.id);
+                let speed = match c.rpm {
+                    _ if stuck => "не крутится".into(),
+                    None => "–".into(),
+                    Some(v) if v < 1.0 => "стоит".into(),
+                    Some(v) => format!("{:.0} об/мин", ease(ui, r.id.with("rpm"), v, 0.8)),
+                };
+                let pct = c.value.map_or("–".into(), |v| format!("{:.0}%", ease(ui, r.id.with("pct"), v, 0.8)));
+                let row = rect.shrink2(vec2(12.0, 0.0));
+                let (left, right) = row.split_left_right_at_x(row.right() - 46.0);
+                let (name, mid) = left.split_left_right_at_x(left.right() - 92.0);
+                cell(ui, name.with_max_x(name.right() - 6.0), label, if on { bold(16.0) } else { text(16.0) }, p.ink, Align::Min);
+                cell(ui, mid, speed, text(15.0), if stuck { p.hot } else { p.ink }, Align::Max);
+                cell(ui, right, pct, bold(15.0), p.muted, Align::Max);
+                if r.clicked() {
+                    self.cooling.selected = Some(c.id.clone());
+                }
+            }
+        });
+        ui.add_space(12.0);
+    }
+
     fn inspector(&mut self, ui: &mut Ui) {
+        self.fan_list(ui);
         self.todo(ui);
         let pi = self.shown_preset();
         match self.cooling.selected.clone() {
@@ -324,7 +375,7 @@ impl App {
         self.empty_headers(ui);
     }
 
-    /// Имя, обороты и почему они такие.
+    /// Имя и почему скорость такая.
     fn fan_now(&mut self, ui: &mut Ui, ctl: &crate::hw::Control) {
         let p = pal(ui);
         let id = &ctl.id;
@@ -343,18 +394,15 @@ impl App {
                 ui.painter().add(Shape::closed_line(vec![at(-6.0, 6.0), at(-5.0, 2.5), at(3.0, -5.5), at(5.5, -3.0), at(-2.5, 5.0)], ink));
             }
         });
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
-        let soft = |n: &str, v: f32| ease(ui, Id::unique((n, id)), v, 0.8);
-        let (rpm, pct) = (soft("rpm", ctl.rpm.unwrap_or(0.0)), soft("pct", ctl.value.unwrap_or(0.0)));
-        let g = ui.painter();
-        let r = g.text(rect.left_center(), Align2::LEFT_CENTER, format!("{rpm:.0}"), num(62.0), p.ink);
-        g.text(r.right_bottom() + vec2(8.0, -12.0), Align2::LEFT_BOTTOM, "об/мин", text(16.0), p.muted);
-        g.text(pos2(rect.right(), r.bottom() - 8.0), Align2::RIGHT_BOTTOM, format!("{pct:.0}%"), num(34.0), p.muted);
         if !self.cfg.fans[id].seen {
             hint(ui, "Похоже, сюда ничего не подключено. Если вентилятор здесь есть, раскрутите его: «Тяга» увидит обороты и добавит его на схему.");
             self.spin_button(ui, id);
         } else if self.live.stalled.contains(id) {
             ui.add(Label::new(RichText::new("Команда есть, а оборотов нет. Проверьте провод и не мешает ли что-то лопастям. Остальные вентиляторы работают чуть быстрее.").color(p.hot)).wrap());
+            if ui.button("Его больше нет").on_hover_text("Если вы вынули этот вентилятор. Вернёте, и он появится сам").clicked() {
+                self.cfg.fans.get_mut(id).unwrap().seen = false;
+                self.cooling.selected = None;
+            }
         } else if self.live.spinning.as_deref() == Some(id) {
             ui.label("Раскручиваю, чтобы вы его узнали");
         } else if self.live.calibration.as_ref().is_some_and(|c| c.fan == *id) {
@@ -386,7 +434,8 @@ impl App {
             });
         }
         ui.add_space(2.0);
-        let fan = &self.cfg.fans[id];
+        let airy = self.cfg.fans.values().any(|f| f.seen && !matches!(f.place, Place::Cpu | Place::Pump | Place::Gpu));
+        let fan = self.cfg.fans.get_mut(id).unwrap();
         match &mut mode {
             Mode::Bios => {
                 hint(ui, "Скоростью управляет материнская плата или видеокарта, «Тяга» не вмешивается.");
@@ -407,15 +456,24 @@ impl App {
                 source_combo(ui, &mut c.source, fan.place, &self.live);
             }
             Mode::Smart => {
+                slide_from(ui, "Этот вентилятор", &mut fan.trim, -20.0..=40.0, Some(0.0), |v| match v {
+                    0.0 => "как подберёт «Тяга»".into(),
+                    v if v < 0.0 => format!("тише на {:.0}%", -v),
+                    v => format!("быстрее на {v:.0}%"),
+                });
+                hint(ui, "Нужна точная скорость? Включите «Ручной».");
+                ui.add_space(6.0);
+                caption(ui, &format!("Для всех умных в «{}»", preset.name));
                 let s = &mut preset.smart;
-                hint(ui, format!("Подбирает самые тихие обороты, при которых держится эта температура. Она общая для всех умных вентиляторов в «{}».", preset.name));
                 slide(ui, "Держать температуру", &mut s.target, 45.0..=85.0, "°");
-                ui.add_space(-8.0);
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
-                let muted = pal(ui).muted;
-                cell(ui, r, "прохладнее, но громче", text(14.0), muted, Align::Min);
-                cell(ui, r, "теплее, но тише", text(14.0), muted, Align::Max);
-                ui.add_space(2.0);
+                ends(ui, "прохладнее, но громче", "теплее, но тише");
+                if airy {
+                    let mut air = (s.air * 100.0).round();
+                    if slide(ui, "Продув корпуса", &mut air, 0.0..=100.0, "%") {
+                        s.air = air / 100.0;
+                    }
+                    ends(ui, "тише", "меньше жара в корпусе");
+                }
                 let paces = [(0.2, "Спокойно"), (0.5, "Средне"), (0.85, "Быстро")];
                 let mut pace = paces.iter().min_by(|a, b| (a.0 - s.response).abs().total_cmp(&(b.0 - s.response).abs())).unwrap().0;
                 let word = paces.iter().find(|x| x.0 == pace).unwrap().1.to_lowercase();
@@ -424,7 +482,7 @@ impl App {
                     slide(ui, "Обороты не ниже", &mut s.min, 0.0..=60.0, "%");
                     slide(ui, "Обороты не выше", &mut s.max, 30.0..=100.0, "%");
                     s.min = s.min.min(s.max - 5.0);
-                    hint(ui, "Тоже общие для всех умных вентиляторов. При перегреве верхний предел снимается сам.");
+                    hint(ui, "При перегреве верхний предел снимается сам.");
                     caption(ui, "Как быстро разгоняться");
                     if segmented(ui, "pace", &mut pace, &paces, 15.0) {
                         s.response = pace;
@@ -482,36 +540,34 @@ impl App {
         ui.add_space(4.0);
         switch(ui, &mut fan.can_stop, "Останавливать в простое", "Когда прохладно, встаёт совсем. Потеплеет, включится сам. Работает в режиме «Умный».");
 
-        if !ctl.is_gpu() {
-            ui.add_space(6.0);
-            caption(ui, "Самая тихая скорость");
-            match self.live.calibration.clone() {
-                Some(c) if c.fan == *id && self.live.calib_queue.is_none() => {
-                    check_meter(ui, c.progress);
-                    self.check_now(ui, &c);
-                    if ui.button("Остановить проверку").clicked() {
-                        self.engine.send(Cmd::CancelCalibration);
-                    }
+        ui.add_space(6.0);
+        caption(ui, "Самая тихая скорость");
+        match self.live.calibration.clone() {
+            Some(c) if c.fan == *id && self.live.calib_queue.is_none() => {
+                check_meter(ui, c.progress);
+                self.check_now(ui, &c);
+                if ui.button("Остановить проверку").clicked() {
+                    self.engine.send(Cmd::CancelCalibration);
                 }
-                busy => {
-                    let fan = &self.cfg.fans[id];
-                    if let Some(m) = fan.max_rpm {
-                        range_bar(ui, fan.min, ctl.value.unwrap_or(0.0));
-                        let from = if fan.min < 1.0 { "Не глохнет даже на самом малом ходу".into() } else { format!("Крутится от {:.0}%, ниже глохнет", fan.min) };
-                        hint(ui, format!("{from}. На полном ходу {m:.0} об/мин. «Тяга» держит не меньше {:.0}%.", fan.low()));
-                    } else {
-                        hint(ui, format!("Неизвестна, поэтому «Тяга» держит не меньше {:.0}%. Проверка разгонит вентилятор и замедлит до остановки, это около минуты.", fan.low()));
-                    }
-                    let b = Button::new(if fan.max_rpm.is_some() { "Проверить его заново" } else { "Проверить только его" });
-                    if ui.add_enabled(busy.is_none() && fan.seen, b).clicked() {
-                        let (id, label) = (id.clone(), fan.label.clone());
-                        self.ask(
-                            format!("Проверить «{label}»?"),
-                            "Вентилятор разгонится и ненадолго остановится. Если к этому разъёму подключена помпа водяного охлаждения, нажмите «Отмена» и укажите в «Где стоит» «Помпа СЖО».",
-                            "Проверить",
-                            move |app, _| app.engine.send(Cmd::Calibrate(id)),
-                        );
-                    }
+            }
+            busy => {
+                let fan = &self.cfg.fans[id];
+                if let Some(m) = fan.max_rpm {
+                    range_bar(ui, fan.min, ctl.value.unwrap_or(0.0));
+                    let from = if fan.min < 1.0 { "Не глохнет даже на самом малом ходу".into() } else { format!("Крутится от {:.0}%, ниже глохнет", fan.min) };
+                    hint(ui, format!("{from}. На полном ходу {m:.0} об/мин. «Тяга» держит не меньше {:.0}%.", fan.low()));
+                } else {
+                    hint(ui, format!("Неизвестна, поэтому «Тяга» держит не меньше {:.0}%. Проверка разгонит вентилятор и замедлит до остановки, это около минуты.", fan.low()));
+                }
+                let b = Button::new(if fan.max_rpm.is_some() { "Проверить его заново" } else { "Проверить только его" });
+                if ui.add_enabled(busy.is_none() && fan.seen, b).clicked() {
+                    let (id, label) = (id.clone(), fan.label.clone());
+                    self.ask(
+                        format!("Проверить «{label}»?"),
+                        "Вентилятор разгонится и ненадолго остановится. Если к этому разъёму подключена помпа водяного охлаждения, нажмите «Отмена» и укажите в «Где стоит» «Помпа СЖО».",
+                        "Проверить",
+                        move |app, _| app.engine.send(Cmd::Calibrate(id)),
+                    );
                 }
             }
         }
@@ -661,6 +717,15 @@ fn pair(ui: &mut Ui, yes: &str, no: &str) -> Option<bool> {
 
 fn caption(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).font(bold(15.0)));
+}
+
+/// Что значат края ползунка.
+fn ends(ui: &mut Ui, left: &str, right: &str) {
+    ui.add_space(-8.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+    let muted = pal(ui).muted;
+    cell(ui, r, left, text(14.0), muted, Align::Min);
+    cell(ui, r, right, text(14.0), muted, Align::Max);
 }
 
 fn check_meter(ui: &mut Ui, k: f32) {

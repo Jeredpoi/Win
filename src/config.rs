@@ -2,7 +2,7 @@ use crate::hw::Control;
 use crate::sys::energy::{Eco, EcoMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Source {
@@ -43,6 +43,13 @@ pub struct Smart {
     pub max: f32,
     /// 0 лениво, 1 резко.
     pub response: f32,
+    /// Насколько сильно корпусные продувают корпус по выделяемому теплу, даже если чипы не горячие. 0 никак, 1 сильно.
+    #[serde(default = "half")]
+    pub air: f32,
+}
+
+fn half() -> f32 {
+    0.5
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,21 +74,21 @@ impl Preset {
     }
 
     pub fn builtin() -> Vec<Preset> {
-        let p = |id: &str, name: &str, default_mode, target, min, max, response| Preset {
+        let p = |id: &str, name: &str, default_mode, target, min, max, response, air| Preset {
             id: id.into(),
             name: name.into(),
             default_mode,
-            smart: Smart { target, min, max, response },
+            smart: Smart { target, min, max, response, air },
             fans: HashMap::new(),
             power_plan: None,
             eco: None,
         };
         vec![
-            p("quiet", "Тихий", Mode::Smart, 74.0, 20.0, 55.0, 0.2),
-            p("balance", "Баланс", Mode::Smart, 66.0, 25.0, 80.0, 0.5),
-            p("game", "Игры", Mode::Smart, 60.0, 35.0, 100.0, 0.85),
-            p("max", "Максимум", Mode::Fixed(100.0), 50.0, 60.0, 100.0, 1.0),
-            p("bios", "Как в BIOS", Mode::Bios, 66.0, 25.0, 80.0, 0.5),
+            p("quiet", "Тихий", Mode::Smart, 74.0, 20.0, 55.0, 0.2, 0.5),
+            p("balance", "Баланс", Mode::Smart, 66.0, 25.0, 80.0, 0.5, 0.6),
+            p("game", "Игры", Mode::Smart, 60.0, 35.0, 100.0, 0.85, 0.7),
+            p("max", "Максимум", Mode::Fixed(100.0), 50.0, 60.0, 100.0, 1.0, 1.0),
+            p("bios", "Как в BIOS", Mode::Bios, 66.0, 25.0, 80.0, 0.5, 0.6),
         ]
     }
 
@@ -134,6 +141,9 @@ pub struct Fan {
     /// Проценты, на которых корпус гудит: проскакиваем.
     #[serde(default)]
     pub avoid: Option<(f32, f32)>,
+    /// Насколько быстрее или тише остальных крутить его в умном режиме, в процентах.
+    #[serde(default)]
+    pub trim: f32,
 }
 
 impl Fan {
@@ -234,10 +244,15 @@ pub struct Config {
     pub skipped: Vec<String>,
     pub eco: EcoMode,
     pub eco_custom: Eco,
+    /// Под нагрузкой экономия отступает. В старых настройках поля нет: там человек выбирал постоянную.
+    #[serde(default)]
+    pub eco_auto: bool,
     /// Программы, которые всегда работают в режиме эффективности.
     pub eco_apps: Vec<String>,
     /// Рублей за кВт·ч.
     pub tariff: f32,
+    /// Замеры по ваттметру в розетке.
+    pub outlet: Vec<crate::wall::Point>,
 }
 
 impl Default for Config {
@@ -257,10 +272,24 @@ impl Default for Config {
             skipped: vec![],
             eco: EcoMode::Off,
             eco_custom: Eco::default(),
+            eco_auto: true,
             eco_apps: vec![],
             tariff: 6.0,
+            outlet: vec![],
         }
     }
+}
+
+/// Записать файл целиком или не трогать его: выключение посреди записи не оставит половину.
+pub fn write_whole(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    // Без этого Windows может переименовать файл раньше, чем допишет его на диск.
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, path)
 }
 
 impl Config {
@@ -296,7 +325,7 @@ impl Config {
             return want.into();
         }
         let base = want.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
-        (2..).map(|n| format!("{base} {n}")).find(|s| !busy(s)).unwrap()
+        (2..).map(|n| format!("{base} {n}").trim_start().to_string()).find(|s| !busy(s)).unwrap()
     }
 
     pub fn dir() -> PathBuf {
@@ -304,17 +333,30 @@ impl Config {
         PathBuf::from(base.unwrap_or_default()).join(if cfg!(windows) { "Tyaga" } else { ".config/tyaga" })
     }
 
-    /// Битый файл откладываем в сторону, чтобы не потерять чужие кривые молча.
     pub fn load() -> Self {
-        let path = Self::dir().join("config.json");
-        let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
-        match serde_json::from_str::<Config>(&text) {
-            Ok(c) => c.repaired(),
-            Err(_) => {
-                let _ = std::fs::rename(&path, path.with_extension("broken.json"));
-                Self::default()
+        Self::load_from(&Self::dir())
+    }
+
+    /// Битый файл откладываем в сторону, чтобы не потерять чужие кривые молча, и берём прошлую копию.
+    fn load_from(dir: &Path) -> Self {
+        let path = dir.join("config.json");
+        // Файл мог на миг занять антивирус. Принять это за пустые настройки значит затереть настоящие.
+        let mut read = std::fs::read(&path);
+        for _ in 0..20 {
+            match &read {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(100)),
+                _ => break,
             }
+            read = std::fs::read(&path);
         }
+        if let Ok(b) = &read {
+            if let Ok(c) = serde_json::from_slice::<Config>(b) {
+                return c.repaired();
+            }
+            let _ = std::fs::rename(&path, path.with_extension("broken.json"));
+        }
+        let old = std::fs::read(dir.join("config.old.json")).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok());
+        old.map(Config::repaired).unwrap_or_default()
     }
 
     pub fn repaired(mut self) -> Self {
@@ -325,8 +367,12 @@ impl Config {
         }
         for p in &mut self.presets {
             for m in p.fans.values_mut().chain([&mut p.default_mode]) {
+                if let Mode::Fixed(v) = m {
+                    *v = v.clamp(0.0, 100.0);
+                }
                 if let Mode::Curve(c) = m {
                     c.points.retain(|p| p.0.is_finite() && p.1.is_finite());
+                    c.points.iter_mut().for_each(|p| *p = (p.0.clamp(0.0, 120.0), p.1.clamp(0.0, 100.0)));
                     c.points.sort_by(|a, b| a.0.total_cmp(&b.0));
                     if c.points.len() < 2 {
                         *c = Curve::default();
@@ -335,12 +381,21 @@ impl Config {
             }
             p.smart.min = p.smart.min.clamp(0.0, 95.0);
             p.smart.max = p.smart.max.clamp(p.smart.min + 5.0, 100.0);
+            p.smart.target = p.smart.target.clamp(40.0, 90.0);
+            p.smart.response = p.smart.response.clamp(0.0, 1.0);
+            p.smart.air = p.smart.air.clamp(0.0, 1.0);
+        }
+        for f in self.fans.values_mut() {
+            f.min = f.min.clamp(0.0, 100.0);
+            f.trim = f.trim.clamp(-20.0, 40.0);
+            f.avoid = f.avoid.map(|(lo, hi)| (lo.clamp(0.0, 97.0), hi.clamp(0.0, 100.0))).filter(|(lo, hi)| lo < hi);
         }
         if let Some(l) = &mut self.limits {
             *l = Limits { cpu: l.cpu.clamp(70.0, 100.0), gpu: l.gpu.clamp(70.0, 95.0) };
         }
         self.eco_custom = self.eco_custom.repaired();
-        self.tariff = self.tariff.clamp(0.0, 1000.0);
+        self.tariff = if self.tariff.is_finite() { self.tariff.clamp(0.0, 1000.0) } else { 6.0 };
+        self.outlet.retain(|p| p.wall.is_finite() && p.chips.is_finite() && p.chips >= 0.0 && p.wall >= p.chips);
         // Одинаковые имена не различить в списке: нумеруем.
         let mut ids: Vec<String> = self.fans.keys().cloned().collect();
         ids.sort();
@@ -355,11 +410,19 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let dir = Self::dir();
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join("config.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, dir.join("config.json"))
+        self.save_to(&Self::dir())
+    }
+
+    fn save_to(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("config.json");
+        // Прошлая копия на случай, если новую испортит диск. Битую поверх хорошей не кладём.
+        if let Ok(old) = std::fs::read(&path)
+            && serde_json::from_slice::<Config>(&old).is_ok()
+        {
+            let _ = write_whole(&dir.join("config.old.json"), &old);
+        }
+        write_whole(&path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Заводит карточку для нового вентилятора: понятное имя и вероятное место в корпусе.
@@ -404,6 +467,7 @@ impl Config {
                 can_stop: place == Place::Gpu,
                 seen: c.rpm.unwrap_or(0.0) > 50.0 || place == Place::Gpu,
                 avoid: None,
+                trim: 0.0,
             },
         );
     }
@@ -466,11 +530,47 @@ mod tests {
     }
 
     #[test]
+    fn broken_file_falls_back_to_the_previous_copy() {
+        let dir = std::env::temp_dir().join(format!("tyaga-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Config::load_from(&dir), Config::default());
+        let mut c = Config { tariff: 7.0, ..Config::default() };
+        c.save_to(&dir).unwrap();
+        c.tariff = 8.0;
+        c.save_to(&dir).unwrap();
+        assert_eq!(Config::load_from(&dir).tariff, 8.0);
+        // Питание пропало: вместо настроек нули.
+        std::fs::write(dir.join("config.json"), [0u8; 300]).unwrap();
+        assert_eq!(Config::load_from(&dir).tariff, 7.0);
+        assert!(dir.join("config.broken.json").exists());
+        // Следующее сохранение не портит хорошую копию битой.
+        std::fs::write(dir.join("config.json"), "{").unwrap();
+        c.save_to(&dir).unwrap();
+        assert_eq!(serde_json::from_slice::<Config>(&std::fs::read(dir.join("config.old.json")).unwrap()).unwrap().tariff, 7.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crazy_numbers_are_tamed() {
+        let mut c = Config::default();
+        c.presets[0].smart = Smart { target: 900.0, min: -5.0, max: 700.0, response: 9.0, air: 7.0 };
+        c.presets[0].fans.insert("a".into(), Mode::Fixed(-40.0));
+        let f = Fan { label: "12".into(), place: Place::Rear, min: 400.0, max_rpm: None, can_stop: false, seen: true, avoid: Some((60.0, 20.0)), trim: 0.0 };
+        c.fans = [("a".to_string(), f.clone()), ("b".to_string(), f)].into();
+        let c = c.repaired();
+        assert_eq!(c.presets[0].smart, Smart { target: 90.0, min: 0.0, max: 100.0, response: 1.0, air: 1.0 });
+        assert_eq!(*c.presets[0].mode("a"), Mode::Fixed(0.0));
+        assert_eq!((c.fans["a"].min, c.fans["a"].avoid), (100.0, None));
+        assert_ne!(c.fans["a"].label, c.fans["b"].label);
+    }
+
+    #[test]
     fn old_config_without_new_fields_loads() {
         let c: Config = serde_json::from_str(r#"{"animate":false}"#).unwrap();
         assert!(!c.animate);
         assert_eq!(c.presets.len(), 5);
         assert_eq!((c.eco, c.eco_custom, c.tariff), (EcoMode::Off, Eco::LIGHT, 6.0));
+        assert!(!c.eco_auto && Config::default().eco_auto);
         let p: Preset = serde_json::from_str(r#"{"id":"a","name":"a","default_mode":"Bios","smart":{"target":60,"min":20,"max":90,"response":0.5}}"#).unwrap();
         assert_eq!(p.eco, None);
     }

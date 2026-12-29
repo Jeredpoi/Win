@@ -233,6 +233,11 @@ pub fn setting(ui: &mut Ui, name: &str, note: &str, control: impl FnOnce(&mut Ui
 
 /// Ползунок с подписью и значением над дорожкой.
 pub fn slide(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, unit: &str) -> bool {
+    slide_from(ui, label, v, range, None, |v| format!("{v:.0}{unit}"))
+}
+
+/// Ползунок, у которого есть середина: полоса растёт от неё, двойной щелчок возвращает к ней.
+pub fn slide_from(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, mid: Option<f32>, say: impl Fn(f32) -> String) -> bool {
     let p = pal(ui);
     let (rect, area) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     // Ловим только дорожку: щелчок по подписи не должен менять значение.
@@ -245,6 +250,13 @@ pub fn slide(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclus
         && let Some(m) = r.interact_pointer_pos()
     {
         *v = remap_clamp(m.x, track.x_range(), lo..=hi).round();
+        // К середине слегка прилипает.
+        if let Some(z) = mid.filter(|z| (*v - z).abs() < (hi - lo) * 0.03) {
+            *v = z;
+        }
+    }
+    if let Some(z) = mid.filter(|_| r.double_clicked()) {
+        *v = z;
     }
     if r.has_focus() {
         ui.memory_mut(|m| m.set_focus_lock_filter(r.id, EventFilter { horizontal_arrows: true, ..Default::default() }));
@@ -255,9 +267,13 @@ pub fn slide(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclus
     let x = remap_clamp(*v, lo..=hi, track.x_range());
     let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 20.0));
     cell(ui, top, label, text(15.0), p.muted, Align::Min);
-    cell(ui, top, format!("{v:.0}{unit}"), bold(16.0), p.ink, Align::Max);
+    cell(ui, top, say(*v), bold(16.0), p.ink, Align::Max);
     ui.painter().rect_filled(track, 3.0, p.line);
-    ui.painter().rect_filled(Rect::from_min_max(track.min, pos2(x, track.bottom())), 3.0, p.ink);
+    let zero = mid.map_or(track.left(), |z| remap_clamp(z, lo..=hi, track.x_range()));
+    ui.painter().rect_filled(Rect::from_x_y_ranges(zero.min(x)..=zero.max(x), track.y_range()), 3.0, p.ink);
+    if mid.is_some() {
+        ui.painter().vline(zero, track.y_range().expand(4.0), Stroke::new(2.0, p.ink));
+    }
     let h = Rect::from_center_size(pos2(x, track.center().y), vec2(12.0, 20.0));
     ui.painter().rect(h, 3.0, p.signal, Stroke::new(if r.has_focus() || r.dragged() { 2.5 } else { 1.5 }, p.ink), StrokeKind::Middle);
     *v != before

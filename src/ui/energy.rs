@@ -1,6 +1,7 @@
 use super::*;
 use crate::sys::energy::{self, Eco, EcoMode, Gpu, Timer};
 use crate::usage::{Day, day_month};
+use crate::wall::{self, Point, Progress};
 
 #[derive(Default)]
 pub struct State {
@@ -9,6 +10,14 @@ pub struct State {
     /// Когда читали таймеры. План питания меняют и без нас, поэтому перечитываем.
     read: Option<Instant>,
     new_app: String,
+    /// Сглаженные ватты и загрузка: процессор, видеокарта.
+    avg: Option<([f32; 2], [f32; 2])>,
+    seen: u64,
+    /// С какого показания начат замер по ваттметру.
+    meter: Option<u64>,
+    meter_text: String,
+    /// Подсказка, кто ест больше всех. Меняем не чаще раза в 10 секунд, чтобы её успели прочитать.
+    tip: Option<(String, Instant)>,
 }
 
 impl State {
@@ -55,7 +64,7 @@ fn bars(ui: &mut Ui, days: &[(i64, Option<Day>)], tariff: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 212.0), Sense::hover());
     let plot = Rect::from_min_max(rect.min + vec2(40.0, 24.0), rect.max - vec2(0.0, 24.0));
     let g = ui.painter().clone();
-    let wh = |d: &Option<Day>| d.map_or(0.0, |d| d.wh);
+    let wh = |d: &Option<Day>| d.map_or(0.0, |d| d.total());
     let top = days.iter().map(|d| wh(&d.1)).fold(0.0, f64::max);
     let peak = days.iter().rposition(|d| top > 0.0 && wh(&d.1) == top);
     let scale = nice(top / 1000.0) * 1000.0;
@@ -86,22 +95,37 @@ fn bars(ui: &mut Ui, days: &[(i64, Option<Day>)], tariff: f32) {
         g.text(pos2(x, plot.bottom() + 6.0), Align2::CENTER_TOP, &name, font, color);
         if let Some(d) = d {
             // Даже крошечный расход виден, чтобы не путать его с днём без данных.
-            let t = y(d.wh).min(plot.bottom() - 2.0);
+            let t = y(d.total()).min(plot.bottom() - 2.0);
             let half = ((w - 10.0) / 2.0).clamp(2.0, 17.0);
             let bar = Rect::from_min_max(pos2(x - half, t), pos2(x + half, plot.bottom()));
             let round = 4.0f32.min(bar.height()) as u8;
-            g.rect_filled(bar, CornerRadius { nw: round, ne: round, sw: 0, se: 0 }, if i == last { p.signal } else { p.ink });
+            let round = CornerRadius { nw: round, ne: round, sw: 0, se: 0 };
+            // Сверху бледнее: оценка для остального ПК, снизу измеренные чипы.
+            let chips = if i == last { p.signal } else { p.ink };
+            g.rect_filled(bar, round, if d.rest_wh > 0.0 { p.muted.gamma_multiply(0.55) } else { chips });
+            if d.rest_wh > 0.0 {
+                g.rect_filled(Rect::from_min_max(pos2(bar.left(), y(d.wh)), bar.max), 0.0, chips);
+            }
             if i == last || Some(i) == peak {
-                g.text(pos2(x, t - 4.0), Align2::CENTER_BOTTOM, format!("{:.2}", d.wh / 1000.0).replace('.', ","), bold(14.0), p.ink);
+                g.text(pos2(x, t - 4.0), Align2::CENTER_BOTTOM, format!("{:.2}", d.total() / 1000.0).replace('.', ","), bold(14.0), p.ink);
             }
         }
         r.on_hover_ui_at_pointer(|ui| {
             ui.label(RichText::new(&name).font(bold(15.0)));
             match d {
                 Some(d) => {
-                    ui.label(format!("{}, {}", kwh(d.wh), rub(d.wh, tariff)));
                     let avg = if d.secs > 0.0 { d.wh * 3600.0 / d.secs } else { 0.0 };
-                    hint(ui, format!("За {}, в среднем {avg:.0} Вт", duration(d.secs as u64)));
+                    if d.rest_secs > 0.0 {
+                        ui.label(format!("От розетки около {}, {}", kwh(d.total()), rub(d.total(), tariff)));
+                        hint(ui, format!("Из них процессор и видеокарта {}", kwh(d.wh)));
+                        if !d.whole() {
+                            hint(ui, format!("Остальной ПК учтён только за {}", duration(d.rest_secs as u64)));
+                        }
+                    } else {
+                        ui.label(format!("{}, {}", kwh(d.wh), rub(d.wh, tariff)));
+                        hint(ui, "Только процессор и видеокарта");
+                    }
+                    hint(ui, format!("За {}, чипы в среднем {avg:.0} Вт", duration(d.secs as u64)));
                 }
                 None => drop(hint(ui, "Нет данных: «Тяга» не работала")),
             }
@@ -110,22 +134,60 @@ fn bars(ui: &mut Ui, days: &[(i64, Option<Day>)], tariff: f32) {
     g.hline(plot.x_range(), plot.bottom(), Stroke::new(1.0, p.muted));
 }
 
-fn describe(m: EcoMode, nvidia: bool) -> String {
+fn describe(m: EcoMode, nvidia: bool, auto: bool) -> String {
     let gpu = |s: &'static str| if nvidia { s } else { "" };
-    match m {
-        EcoMode::Off => "«Тяга» не вмешивается: работают ваши настройки Windows и обычная мощность видеокарты.".into(),
-        EcoMode::Light => format!(
-            "Процессор работает без турбочастот{}, шина PCI Express засыпает в простое. В браузере и документах разницы не видно. \
+    match (m, auto) {
+        (EcoMode::Off, _) => "«Тяга» не вмешивается: работают ваши настройки Windows и обычная мощность видеокарты. Для начала попробуйте «Лёгкую».".into(),
+        (EcoMode::Light, true) => "Пока нагрузки нет, процессор работает без турбочастот, а шина PCI Express засыпает. \
+             В браузере, документах и видео разницы почти не видно. Игры идут как обычно."
+            .into(),
+        (EcoMode::Strong, true) => "Пока нагрузки нет, процессор не поднимается выше 70% обычной частоты. Меньше тепла и шума, \
+             но программы и страницы открываются медленнее. Игры идут как обычно."
+            .into(),
+        (EcoMode::Light, false) => format!(
+            "Процессор всегда работает без турбочастот{}, шина PCI Express засыпает в простое. \
              Игры и тяжёлые программы идут медленнее, сильнее всего те, что упираются в процессор.",
             gpu(", видеокарте достаётся 85% её обычной мощности")
         ),
-        EcoMode::Strong => format!(
-            "Процессор не поднимается выше 70% частоты{}. Хорошо для фильмов, текста и ночных загрузок. \
+        (EcoMode::Strong, false) => format!(
+            "Процессор никогда не поднимается выше 70% обычной частоты{}. Хорошо для фильмов, текста и ночных загрузок. \
              Игры, монтаж и сборка программ заметно замедлятся.",
             gpu(", видеокарта ограничена 70% мощности")
         ),
-        EcoMode::Custom => "Всё настраиваете сами. Чем ниже пределы, тем меньше расход, тепло и скорость.".into(),
+        (EcoMode::Custom, _) => "Всё настраиваете сами. Чем ниже пределы, тем меньше расход, тепло и скорость.".into(),
     }
+}
+
+/// Кто сейчас ест больше всех и что с этим сделать. Только по показаниям датчиков.
+fn advice(watts: [f32; 2], load: [f32; 2], top: Option<(&str, f32)>, screen_never: bool) -> String {
+    let ([cpu_w, gpu_w], [cpu, gpu]) = (watts, load);
+    if gpu < 12.0 && gpu_w >= 35.0 {
+        return format!(
+            "Видеокарта почти без дела, но берёт {gpu_w:.0} Вт. Так бывает при высокой частоте экрана или двух мониторах: \
+             попробуйте частоту пониже на странице «Windows»."
+        );
+    }
+    if cpu < 12.0 && gpu < 12.0 {
+        return if screen_never {
+            "Нагрузки почти нет. Экран сейчас сам не гаснет: включите это ниже, монитор часто берёт больше процессора.".into()
+        } else {
+            "Нагрузки почти нет, чипы берут немного.".into()
+        };
+    }
+    if gpu_w > cpu_w {
+        return "Больше всего сейчас берёт видеокарта: её занимает игра, видео или другая графика.".into();
+    }
+    match top.filter(|t| t.1 >= 5.0) {
+        Some((name, pct)) => format!("Больше всего сейчас берёт процессор. Сильнее всех его занимает {name}: {pct:.0}%."),
+        None => "Больше всего сейчас берёт процессор: его понемногу занимают разные программы.".into(),
+    }
+}
+
+/// Сравнение спокойных минут. Цифры только измеренные.
+fn compared(off: f64, on: f64) -> String {
+    let saved = off - on;
+    let tail = if saved >= 1.0 { format!("Меньше на {saved:.0}\u{a0}Вт.") } else { "Разницы почти нет.".into() };
+    format!("Замеры без нагрузки на этом ПК: с экономией в среднем {on:.0}\u{a0}Вт, без неё {off:.0}\u{a0}Вт. {tail}")
 }
 
 impl App {
@@ -139,25 +201,69 @@ impl App {
         st.timers.poll();
         heading(ui, "Энергия");
         ui.add_space(6.0);
+        self.energy_watch();
         self.energy_now(ui);
+        self.energy_outlet(ui);
         self.energy_mode(ui);
         self.energy_history(ui);
         self.energy_timers(ui);
         self.energy_apps(ui);
     }
 
+    /// Сглаживает показания и раз в 10 секунд обновляет подсказку.
+    fn energy_watch(&mut self) {
+        let (st, live) = (&mut self.energy, &self.live);
+        if st.seen == live.seq {
+            return;
+        }
+        st.seen = live.seq;
+        let i = &live.inputs;
+        let (Some(cpu_w), Some(gpu_w)) = (i.cpu_w, i.gpu_w) else {
+            (st.avg, st.tip) = (None, None);
+            return;
+        };
+        let now = ([cpu_w, gpu_w], [i.cpu_load, i.gpu_load]);
+        let mix = |a: [f32; 2], b: [f32; 2]| [a[0] + (b[0] - a[0]) * 0.1, a[1] + (b[1] - a[1]) * 0.1];
+        let avg = st.avg.map_or(now, |a| (mix(a.0, now.0), mix(a.1, now.1)));
+        st.avg = Some(avg);
+        if st.tip.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        let mut by_name: std::collections::HashMap<&str, f32> = Default::default();
+        for p in live.procs.iter().filter(|p| p.pid != 0) {
+            *by_name.entry(&p.name).or_default() += p.cpu;
+        }
+        let top = by_name.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
+        let never = st.timers.value.is_some_and(|t| t[0] == Some(0));
+        st.tip = Some((advice(avg.0, avg.1, top, never), Instant::now()));
+    }
+
     fn energy_now(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         let now = self.live.usage.days.get(&self.live.today).copied().unwrap_or_default();
+        let i = &self.live.inputs;
+        let what = match (i.cpu_w, i.gpu_w) {
+            (Some(_), None) => "только процессор, сейчас",
+            (None, Some(_)) => "только видеокарта, сейчас",
+            _ => "процессор и видеокарта сейчас",
+        };
         let watts = self.live.history.back().and_then(|s| s.watts).filter(|_| self.live.link == crate::hw::Link::Ok);
+        let wall = self.live.wall.filter(|_| watts.is_some());
+        let what = if wall.is_some() { "от розетки около, оценка" } else { what };
+        let day = match (now.rest_secs > 0.0, now.whole()) {
+            (false, _) => "сегодня",
+            (_, true) => "сегодня, оценка",
+            // Замер сделали посреди дня: раньше считались только чипы.
+            _ => "сегодня, оценка неполная",
+        };
 
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 74.0), Sense::hover());
         let g = ui.painter().clone();
         let mut x = rect.left();
         let fig = [
-            (watts.map_or("–".into(), |w| format!("{w:.0}")), "Вт", "процессор и видеокарта сейчас", 62.0),
-            (format!("{:.2}", now.wh / 1000.0).replace('.', ","), "кВт·ч", "сегодня", 40.0),
-            (rub(now.wh, self.cfg.tariff).trim_end_matches("\u{a0}руб.").into(), "руб.", "за сегодня", 40.0),
+            (wall.or(watts).map_or("–".into(), |w| format!("{w:.0}")), "Вт", what, 62.0),
+            (format!("{:.2}", now.total() / 1000.0).replace('.', ","), "кВт·ч", day, 40.0),
+            (rub(now.total(), self.cfg.tariff).trim_end_matches("\u{a0}руб.").into(), "руб.", "за сегодня", 40.0),
         ];
         for (v, unit, what, size) in fig {
             let base = rect.top() + 48.0;
@@ -167,24 +273,127 @@ impl App {
             let w = g.text(pos2(x, rect.bottom()), Align2::LEFT_BOTTOM, what, text(15.0), p.muted);
             x = u.right().max(w.right()) + 44.0;
         }
-        let i = &self.live.inputs;
+        if let Some((tip, _)) = self.energy.tip.as_ref().filter(|_| watts.is_some()) {
+            ui.add_space(2.0);
+            ui.label(tip);
+        }
         let part = |n: &str, w: Option<f32>| w.map(|w| format!("{n} {w:.0} Вт"));
         let parts: Vec<String> = [part("Процессор", i.cpu_w), part("видеокарта", i.gpu_w)].into_iter().flatten().collect();
-        let split = if watts.is_none() { "Датчики мощности молчат.".into() } else { format!("{}.", parts.join(", ")) };
-        hint(ui, format!("{split} Это показания датчиков самих чипов. Монитор, диски, вентиляторы и потери блока питания сюда не входят, поэтому розетка отдаёт больше."));
+        let split = match (watts, i.cpu_w, i.gpu_w) {
+            (None, ..) => "Датчики мощности молчат, расход сейчас не считается.".into(),
+            (_, None, _) => format!("{}. Мощность процессора не видна, в расход она не попадает.", parts.join(", ")),
+            _ => format!("{}.", parts.join(", ")),
+        };
+        if let (Some(wall), Some(w)) = (wall, watts) {
+            hint(ui, format!("{split} Всё остальное и потери блока питания около {:.0} Вт: это оценка по вашему ваттметру.", wall - w));
+        } else {
+            hint(ui, format!("{split} Это только эти чипы, а не весь ПК. Плата, память, диски, монитор и потери блока питания сюда не входят, поэтому от розетки идёт заметно больше."));
+        }
+    }
 
+    /// Сверка с ваттметром в розетке.
+    fn energy_outlet(&mut self, ui: &mut Ui) {
+        section(ui, "Весь ПК от розетки");
+        let (seq, i) = (self.live.seq, self.live.inputs);
+        let points = self.cfg.outlet.clone();
+        let line = wall::fit(&points);
+        let sure = wall::spread(&points) >= wall::SPREAD;
+        if i.cpu_w.is_none() {
+            hint(ui, "Для сверки с ваттметром нужна мощность процессора, а датчик её пока не показывает.");
+            self.energy.meter = None;
+        } else if let Some(start) = self.energy.meter {
+            let history = self.live.history.iter().map(|s| s.watts).collect();
+            let mut stop = false;
+            let mut problem = None;
+            match wall::progress(&history, seq, start) {
+                Progress::Prepare(s) => {
+                    ui.label(format!("Приготовьтесь: через {s} сек начнётся замер. Если меряете под нагрузкой, вернитесь в игру."));
+                }
+                Progress::Average(s) => {
+                    ui.label(format!("Смотрите на прибор и запомните число. Ещё {s} сек."));
+                }
+                Progress::Jumpy => problem = Some("Нагрузка сильно менялась, замер не годится. Повторите, когда она станет ровнее."),
+                Progress::Lost => problem = Some("Показаний датчиков за эти секунды нет, замер не годится. Повторите."),
+                Progress::Done(chips) => {
+                    ui.label(format!("Готово: процессор и видеокарта брали {chips:.0} Вт. Сколько в это время показывал прибор?"));
+                    ui.horizontal(|ui| {
+                        let r = ui.add(TextEdit::singleline(&mut self.energy.meter_text).hint_text("340").desired_width(90.0).margin(Margin::symmetric(10, 7)));
+                        ui.label("Вт");
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if primary(ui, "Записать").clicked() || enter {
+                            let wall = self.energy.meter_text.trim().replace(',', ".").parse().unwrap_or(f32::NAN);
+                            match wall::add(&mut self.cfg.outlet, Point { wall, chips, gpu: i.gpu_w.is_some() }) {
+                                Ok(()) => {
+                                    self.say("Замер записан", false);
+                                    self.energy.meter_text.clear();
+                                    stop = true;
+                                }
+                                Err(e) => self.say(e, true),
+                            }
+                        }
+                        stop |= ui.button("Отмена").clicked();
+                    });
+                }
+            }
+            if let Some(why) = problem {
+                self.say(why, true);
+                stop = true;
+            } else if !matches!(wall::progress(&history, seq, start), Progress::Done(_)) {
+                stop |= ui.button("Отмена").clicked();
+            }
+            if stop {
+                self.energy.meter = None;
+            }
+        } else {
+            let heavy = points.first().is_some_and(|p| p.chips > 120.0);
+            let note = match (points.len(), sure) {
+                (0, _) => "Перепишите сюда число с прибора, и «Тяга» оценит расход всего ПК. Начните без нагрузки: закройте игры, подождите минуту",
+                (_, false) if heavy => "Теперь сделайте второй замер без нагрузки: оценка станет точнее",
+                (_, false) => "Теперь сделайте второй замер под нагрузкой, например в игре: оценка станет точнее",
+                _ => "Нагрузка в замерах разная, этого достаточно. Подключили к прибору что-то ещё? Сбросьте замеры и начните заново",
+            };
+            setting(ui, if points.is_empty() { "Есть ваттметр в розетке?" } else { "Замеры по ваттметру" }, note, |ui| {
+                if ui.button(if points.is_empty() { "Сделать замер" } else { "Ещё замер" }).clicked() {
+                    self.energy.meter = Some(seq);
+                }
+            });
+        }
+        let Some(line) = line else { return };
+        ui.add_space(4.0);
+        if self.live.wall.is_none() {
+            hint(ui, "Датчики сейчас видят не то, что при замере, поэтому оценки нет.");
+        }
+        let loss = if sure { format!(" На каждые 100 Вт чипов от розетки уходит около {:.0} Вт.", line.k * 100.0) } else { String::new() };
+        hint(ui, format!("Постоянная добавка около {:.0} Вт: всё, что включено через прибор, кроме этих чипов.{loss}", line.base));
+        let mut del = None;
+        for (n, p) in points.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("Прибор {:.0} Вт, процессор и видеокарта {:.0} Вт", p.wall, p.chips));
+                if ui.small_button("Убрать").clicked() {
+                    del = Some(n);
+                }
+            });
+        }
+        if let Some(n) = del {
+            self.cfg.outlet.remove(n);
+        }
+        if points.len() > 1 && ui.button("Сбросить замеры").clicked() {
+            self.cfg.outlet.clear();
+        }
     }
 
     fn energy_history(&mut self, ui: &mut Ui) {
         let (usage, today) = (self.live.usage.clone(), self.live.today);
         let days: Vec<(i64, Option<Day>)> = (today - DAYS + 1..=today).map(|d| (d, usage.days.get(&d).copied())).collect();
-        section(ui, "Последние 14 дней, кВт·ч");
+        let rest = days.iter().filter_map(|d| d.1).any(|d| d.rest_secs > 0.0);
+        section(ui, if rest { "Расход за 14 дней, кВт·ч" } else { "Процессор и видеокарта за 14 дней, кВт·ч" });
         if days.iter().all(|d| d.1.is_none()) {
             hint(ui, "Здесь появится расход по дням, как только датчики покажут мощность.");
         } else {
             bars(ui, &days, self.cfg.tariff);
-            let sum: f64 = days.iter().filter_map(|d| d.1).map(|d| d.wh).sum();
-            hint(ui, format!("Всего {} на {} Считается, пока «Тяга» запущена.", kwh(sum), rub(sum, self.cfg.tariff)));
+            let sum: f64 = days.iter().filter_map(|d| d.1).map(|d| d.total()).sum();
+            let how = if rest { " Бледная часть столбика это оценка для остального ПК. Дни до первого замера не пересчитаны." } else { "" };
+            hint(ui, format!("Всего {} на {} Считается, пока «Тяга» запущена.{how}", kwh(sum), rub(sum, self.cfg.tariff)));
         }
         setting(ui, "Цена электричества", "Рублей за кВт·ч, посмотрите в квитанции", |ui| {
             let d = DragValue::new(&mut self.cfg.tariff)
@@ -203,24 +412,41 @@ impl App {
         ui.add_space(2.0);
         segmented(ui, "eco", &mut self.cfg.eco,
             &[(EcoMode::Off, "Выключена"), (EcoMode::Light, "Лёгкая"), (EcoMode::Strong, "Сильная"), (EcoMode::Custom, "Своя")], 16.0);
-        ui.label(describe(self.cfg.eco, !gpus.is_empty()));
-        if let Some(pr) = self.cfg.preset(&self.live.preset)
-            && let Some(m) = pr.eco
-            && m != self.cfg.eco
-        {
-            hint(ui, format!("Сейчас важнее пресет «{}»: у него записано «{}».", pr.name, m.name().to_lowercase()));
+        let auto = self.cfg.eco_auto;
+        ui.label(describe(self.cfg.eco, !gpus.is_empty(), auto));
+        let own = self.cfg.preset(&self.live.preset).and_then(|p| Some((p.name.clone(), p.eco?)));
+        if let Some((name, m)) = &own {
+            hint(ui, format!("Сейчас важнее пресет «{name}»: в нём записано «{}», и так при любой нагрузке.", m.name().to_lowercase()));
+        }
+        if self.cfg.eco != EcoMode::Off {
+            let state = match (&own, auto, self.live.busy) {
+                (Some(_), ..) => "",
+                (_, true, true) => " Сейчас есть нагрузка, скорость полная.",
+                (_, true, false) => " Сейчас нагрузки нет, экономия работает.",
+                _ => " Сейчас экономия действует всегда, и в играх тоже.",
+            };
+            let note = format!("Экономия отступает за несколько секунд и возвращается примерно через минуту покоя.{state}");
+            setting(ui, "Полная скорость под нагрузкой", &note, |ui| {
+                toggle(ui, &mut self.cfg.eco_auto, "Полная скорость под нагрузкой");
+            });
         }
         if self.cfg.eco == EcoMode::Custom {
             self.energy_custom(ui, &gpus);
         }
-        if self.cfg.eco != EcoMode::Off {
-            ui.add_space(2.0);
-            hint(ui, "Перед первым изменением «Тяга» записала, как было. Выключите экономию, и всё вернётся. \
-                Если просто закрыть «Тягу», план питания останется экономным.");
+        let mode = own.map_or(self.cfg.eco, |o| o.1);
+        if mode != EcoMode::Off {
+            ui.add_space(4.0);
+            hint(ui, match self.live.usage.compare(mode) {
+                Some((off, on)) => compared(off, on),
+                None => "Сравнение в ваттах появится здесь, когда наберётся по 10 минут без нагрузки с этой экономией и без неё.".into(),
+            });
+            hint(ui, "Прежние настройки записаны. Они вернутся, если выключить экономию или выйти из «Тяги», \
+                а после сбоя или отключения света при следующем её запуске.");
         }
     }
 
     fn energy_custom(&mut self, ui: &mut Ui, gpus: &[Gpu]) {
+        let auto = self.cfg.eco_auto;
         let e: &mut Eco = &mut self.cfg.eco_custom;
         let pct = |ui: &mut Ui, name: &str, v: &mut u32, lo: f32, note: String| {
             let mut f = *v as f32;
@@ -229,11 +455,13 @@ impl App {
             hint(ui, note);
             ui.add_space(4.0);
         };
-        pct(ui, "Предел частоты процессора", &mut e.cpu_max, 30.0, "Самая заметная настройка: ниже частота, ниже и напряжение, и нагрев.".into());
+        pct(ui, "Предел частоты процессора", &mut e.cpu_max, 30.0, "Самая заметная настройка: ниже частота, ниже и напряжение, и нагрев. 100% это обычная частота без турбо.".into());
         pct(ui, "Склонность к экономии", &mut e.epp, 0.0, "Как неохотно процессор разгоняется под нагрузкой. 0% сразу на полную, 100% как можно позже.".into());
-        if !gpus.is_empty() {
+        if !gpus.is_empty() && auto {
+            hint(ui, "Мощность видеокарты ограничивается, только если выключить полную скорость под нагрузкой.");
+        } else if !gpus.is_empty() {
             let note = gpus.iter().map(|g| match e.gpu {
-                100 => format!("{}: лимит не меняется, сейчас {:.0} Вт.", g.name, g.limit),
+                100 => format!("{}: лимит не меняется, обычный {:.0} Вт.", g.name, g.default),
                 _ => format!("{}: {:.0} Вт из {:.0}. Карта разрешает от {:.0} Вт.", g.name, e.gpu_watts(g, f32::MAX), g.default, g.min),
             });
             let note = note.collect::<Vec<_>>().join("\n") + "\nТак ограничивать можно только видеокарты NVIDIA.";
@@ -334,6 +562,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advice_names_the_real_eater() {
+        let top = Some(("chrome.exe", 22.0));
+        assert!(advice([30.0, 48.0], [5.0, 3.0], None, false).contains("48 Вт"));
+        assert!(advice([25.0, 15.0], [4.0, 2.0], None, true).contains("Экран"));
+        assert!(!advice([25.0, 15.0], [4.0, 2.0], None, false).contains("Экран"));
+        assert!(advice([60.0, 200.0], [30.0, 97.0], top, false).contains("видеокарта"));
+        assert!(advice([90.0, 20.0], [40.0, 5.0], top, false).contains("chrome.exe: 22%"));
+        assert!(compared(58.0, 49.0).ends_with("Меньше на 9\u{a0}Вт."));
+        assert!(compared(50.0, 50.4).ends_with("Разницы почти нет."));
+    }
 
     #[test]
     fn numbers_read_well() {
