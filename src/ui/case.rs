@@ -283,3 +283,73 @@ impl CaseView {
         (look, focus)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сборки от одного вентилятора до полного корпуса.
+    fn builds() -> Vec<(bool, Vec<Place>)> {
+        use Place::*;
+        vec![
+            (false, vec![Cpu]),
+            (false, vec![Rear, Front, Gpu, Gpu]),
+            (false, vec![Cpu, Rear]),
+            (false, vec![Cpu, Rear, Front, Gpu]),
+            (false, vec![Cpu, Cpu, Rear, Front, Front, Gpu, Gpu]),
+            (false, vec![Rear, Top, Top, Front, Front, Front, Cpu, Gpu, Gpu, Gpu, Bottom, Bottom, Bottom]),
+            (true, vec![Pump, Top, Top, Top, Rear, Front, Front, Gpu]),
+            (true, vec![Pump, Top, Bottom, Bottom, Gpu, Gpu]),
+        ]
+    }
+
+    fn flow(water: bool, places: &[Place]) -> Flow {
+        let jets = |want: &[Place]| -> Vec<Jet> {
+            want.iter()
+                .flat_map(|w| {
+                    let n = places.iter().filter(|p| *p == w).count();
+                    (0..n).map(|i| Jet { fan: mount(*w, i, n, water), power: 0.7 }).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        Flow {
+            inn: jets(&[Place::Front, Place::Bottom]),
+            out: jets(&[Place::Rear, Place::Top]),
+            cpu: jets(&[Place::Cpu]),
+            gpu: jets(&[Place::Gpu]),
+            heat: (0.5, 0.5),
+            tower: (!water).then_some(TOWER),
+        }
+    }
+
+    /// Доля струек, которые входят в деталь не с той стороны: в карту снизу и сквозь пластины, в башню вдоль рёбер.
+    fn wrong(paths: &[Vec<V>], b: Bx, ok: impl Fn(V) -> bool) -> f32 {
+        let inside = |a: V| a.x > b.lo.x && a.x < b.hi.x && a.y > b.lo.y && a.y < b.hi.y && a.z > b.lo.z && a.z < b.hi.z;
+        let bad = |p: &&Vec<V>| p.windows(2).any(|w| inside(w[0]) != inside(w[1]) && !ok(if inside(w[0]) { w[1] } else { w[0] }));
+        paths.iter().filter(bad).count() as f32 / paths.len() as f32
+    }
+
+    #[test]
+    fn air_goes_around_the_parts() {
+        for (water, places) in builds() {
+            let paths = Air::default().sample(1000, &flow(water, &places));
+            let card = wrong(&paths, CARD, |o| o.x > CARD.lo.x && o.x < CARD.hi.x && o.z > CARD.lo.z);
+            let tower = if water { 0.0 } else { wrong(&paths, TOWER, |o| o.x <= TOWER.lo.x || o.x >= TOWER.hi.x) };
+            assert!(card < 0.03 && tower < 0.03, "{places:?}: карта {card}, башня {tower}");
+        }
+    }
+
+    #[test]
+    fn air_never_passes_through_walls() {
+        for (water, places) in builds() {
+            let mut air = Air::default();
+            let f = flow(water, &places);
+            for p in air.sample(400, &f) {
+                for a in &p {
+                    let ok = (-1.0..=WIDTH + 1.0).contains(&a.x) && (-1.0..=DECK + 1.0).contains(&a.y) && (-1.0..=GLASS + 1.0).contains(&a.z);
+                    assert!(ok, "{places:?}: {a:?}");
+                }
+            }
+        }
+    }
+}

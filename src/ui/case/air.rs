@@ -1,9 +1,10 @@
 //! Воздух: каждая струйка идёт по своей гладкой кривой через настоящие вентиляторы и рёбра.
 use super::super::theme::*;
+use super::parts::CARD;
 use super::rotor::Rotor;
 use super::scene::*;
 use eframe::egui::*;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 /// Шаг, с которым кривая разложена на точки, мм.
 const GRAIN: f32 = 6.0;
@@ -87,6 +88,12 @@ impl Air {
         self.streaks.retain(|s| s.head - s.tail < s.path.len() as f32 * GRAIN);
     }
 
+    /// Пути `n` струек, для проверок.
+    #[cfg(test)]
+    pub fn sample(&mut self, n: usize, flow: &Flow) -> Vec<Vec<V>> {
+        (0..n).filter_map(|_| self.launch(flow)).map(|s| s.path.iter().map(|p| p.0).collect()).collect()
+    }
+
     fn launch(&mut self, flow: &Flow) -> Option<Streak> {
         let (mut a, q) = (self.rand() * TAU, self.rand().sqrt() * 0.88);
         // Место в круге сохраняется от вентилятора к вентилятору, поэтому струи не путаются.
@@ -112,23 +119,36 @@ impl Air {
         let (cpu, gpu) = flow.heat;
         let draw = sum(&flow.cpu).min(1.0);
         let mut goals = vec![if flow.tower.is_some() { (0.25 + draw) * near(110.0, 130.0) } else { 0.0 }, (0.08 + 0.5 * sum(&flow.out)) * near(60.0, 90.0), 0.10 * near(300.0, 80.0)];
+        // Прямо под картой: вверх дороги нет.
+        let under = start.y > CARD.hi.y && start.x < CARD.hi.x + 14.0;
+        if under {
+            goals[0] = 0.0;
+            goals[1] = 0.0;
+        }
         goals.extend(flow.gpu.iter().map(|j| 0.95 * j.power * near(300.0, 130.0)));
         let goal = self.pick(&goals)?;
 
         let mut heat = 0.0;
         let mut through_tower = goal == 0;
         let mut leak = goal == 2;
+        // Спереди карта закрывает середину корпуса: воздух сразу решает, пройти над ней или под ней.
+        if !under {
+            let y = if goal < 2 { start.y.min(CARD.lo.y - 22.0) } else { start.y.clamp(CARD.hi.y + 22.0, CARD.hi.y + 74.0) };
+            if (y - start.y).abs() > 1.0 {
+                way.push((v(CARD.hi.x + 38.0, y, start.z), 0.0));
+            }
+        }
         if goal >= 3 {
             // Видеокарта тянет снизу, греет и отпускает вверх и к стеклу.
             let f = flow.gpu[goal - 3].fan;
             let p = f.on_disc(a, q * 0.9);
-            if start.x > p.x + 110.0 {
+            if start.x > p.x + 110.0 && p.x + 74.0 < CARD.hi.x + 10.0 {
                 way.push((p + v(74.0, 36.0, 4.0), 0.0));
             }
             way.push((p + v(20.0, 13.0, 0.0), 0.0));
             way.push((p + v(-6.0, -22.0, 14.0), gpu * 0.6));
             way.push((v(p.x - 12.0, 217.0, 150.0 + self.wide(5.0)), gpu));
-            way.push((v(p.x - 24.0, 186.0 + self.wide(8.0), 146.0 + self.wide(12.0)), gpu));
+            way.push((v(p.x - 24.0, 193.0 + self.wide(5.0), 150.0 + self.wide(12.0)), gpu));
             heat = gpu;
             // Тёплый воздух поднимается, поэтому дальше входит в нижнюю половину круга.
             a = TAU * (-0.05 + 0.3 * self.rand());
@@ -146,6 +166,8 @@ impl Air {
             heat = f32::max(heat, cpu);
             way.push((v(t.lo.x - 6.0, y, z), heat));
         }
+        // Кто не попал в башню, проходит над ней.
+        let over = flow.tower.filter(|_| goal == 1);
         let x = way.last()?.0.x;
         let exits: Vec<f32> = flow
             .out
@@ -155,7 +177,7 @@ impl Air {
                     0.0
                 } else if j.fan.n.x < -0.5 {
                     // К задней стенке путь только мимо башни или сквозь неё.
-                    if through_tower || flow.tower.is_none_or(|t| x < t.lo.x + 30.0) { j.power * 3.0 } else { 0.0 }
+                    if through_tower || over.is_some() || flow.tower.is_none_or(|t| x < t.lo.x + 30.0) { j.power * 3.0 } else { 0.0 }
                 } else if through_tower {
                     0.05 * j.power
                 } else {
@@ -166,17 +188,34 @@ impl Air {
         match self.pick(&exits).filter(|_| !leak) {
             Some(i) => {
                 let f = flow.out[i].fan;
+                let back = f.n.x < -0.5;
+                if let Some(t) = over.filter(|_| back) {
+                    a = PI + self.wide(1.1);
+                    skim(&mut way, t, self.rand());
+                }
                 let p = f.on_disc(a, q);
+                if let Some(t) = flow.tower.filter(|t| goal >= 3 && !back && !through_tower && x < t.hi.x + 20.0) {
+                    // Из-под башни к крыше только в обход.
+                    way.push((v(t.hi.x + 44.0, 172.0, 148.0), heat));
+                    way.push((v(t.hi.x + 50.0, 100.0, 130.0), heat));
+                }
                 if goal < 3 || through_tower {
-                    way.push((p - f.n * 46.0, heat));
+                    way.push((p - f.n * if back { 46.0 } else { 32.0 }, heat));
                 }
                 way.push((p - f.n * 6.0, heat));
             }
             None => {
-                leak |= !through_tower;
+                leak &= !through_tower;
                 // Лишний воздух уходит сквозь решётку над картой или заглушки слотов под ней.
-                let (y, z) = if leak && goal < 3 { (298.0 + self.wide(20.0), 70.0) } else { (180.0 + self.wide(10.0), 150.0) };
-                way.push((v(70.0, y, z), heat));
+                let (y, z) = if leak {
+                    (298.0 + self.wide(20.0), 70.0)
+                } else if let Some(t) = over {
+                    skim(&mut way, t, self.rand());
+                    (70.0 + self.wide(12.0), 110.0)
+                } else {
+                    (191.0 + self.wide(6.0), 150.0)
+                };
+                way.push((v(if over.is_some() { 48.0 } else { 70.0 }, y, z), heat));
                 way.push((v(6.0, y, z), heat));
             }
         }
@@ -229,6 +268,13 @@ impl Air {
             }
         }
     }
+}
+
+/// Над башней к задней стенке.
+fn skim(way: &mut Vec<(V, f32)>, t: Bx, r: f32) {
+    let (y, z) = (t.lo.y - 16.0 - 18.0 * r, 80.0 + 70.0 * r);
+    way.push((v(t.hi.x + 24.0, y, z), 0.0));
+    way.push((v(t.lo.x + 4.0, y, z), 0.0));
 }
 
 fn along(path: &[(V, f32)], at: f32) -> (V, f32) {
