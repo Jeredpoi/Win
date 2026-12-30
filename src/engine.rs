@@ -6,6 +6,7 @@ use crate::sys::{self, energy};
 use crate::beat::{self, Beat};
 use crate::laptop::{Chooser, LapWhy, Wish};
 use crate::health::{Chip, Health, Trend};
+use crate::seek::{self, Seek};
 use crate::trial::{Effect, Next, Trial};
 use crate::usage::{self, Usage};
 use std::collections::{HashMap, VecDeque};
@@ -100,6 +101,8 @@ pub struct Live {
     pub spinning: Option<String>,
     /// Замер пользы корпусных: какой по счёту, сколько всего, сколько секунд осталось.
     pub trial: Option<(usize, usize, f32)>,
+    /// Поиск кулера процессора: доля сделанного и сколько секунд осталось.
+    pub seek: Option<(f32, f32)>,
     pub effects: Option<Vec<Effect>>,
     pub health: [Option<Trend>; 2],
     pub logging: bool,
@@ -128,6 +131,9 @@ pub enum Cmd {
     /// Узнать, какой корпусный вентилятор помогает.
     Trial,
     CancelTrial,
+    /// Найти по нагреву, какой разъём крутит кулер процессора.
+    Seek,
+    CancelSeek,
     ForgetEffects,
     /// ПК почистили: сравнивать температуры заново.
     Cleaned,
@@ -234,6 +240,7 @@ impl Live {
             calib_queue: None,
             spinning: None,
             trial: None,
+            seek: None,
             effects: None,
             health: [None; 2],
             logging: false,
@@ -315,6 +322,7 @@ struct Worker {
     calib: Option<Calib>,
     queue: Option<Queue>,
     trial: Option<Trial>,
+    seek: Option<Seek>,
     /// Сколько показаний подряд каналы карты идут с разной скоростью.
     uneven: u32,
     chooser: Chooser,
@@ -372,6 +380,7 @@ impl Worker {
             calib: None,
             queue: None,
             trial: None,
+            seek: None,
             uneven: 0,
             chooser: Chooser::default(),
             games: Default::default(),
@@ -427,6 +436,7 @@ impl Worker {
                 self.calib = None;
                 self.queue = None;
                 self.trial = None;
+                self.seek = None;
                 self.hw.restart();
             }
             let dt = last.elapsed().as_secs_f32().clamp(0.2, 3.0);
@@ -462,6 +472,7 @@ impl Worker {
                     Err(e) => self.note(format!("{name} не завершён: {e}"), true),
                 }
             }
+            Cmd::Calibrate(_) | Cmd::CalibrateAll | Cmd::Spin(_) | Cmd::Trial if self.seek.is_some() => self.note("Идёт поиск кулера, дождитесь конца или остановите его", false),
             Cmd::Calibrate(_) | Cmd::CalibrateAll | Cmd::Spin(_) if self.trial.is_some() => self.note("Идёт замер пользы вентиляторов, дождитесь конца или остановите его", false),
             Cmd::Calibrate(fan) => {
                 if self.calib.is_some() {
@@ -475,6 +486,8 @@ impl Worker {
                 self.calib = Some(Calib::new(fan));
             }
             Cmd::CalibrateAll => self.calibrate_all(),
+            Cmd::Seek => self.start_seek(),
+            Cmd::CancelSeek => self.seek = None,
             Cmd::Trial => self.start_trial(),
             Cmd::CancelTrial => self.trial = None,
             Cmd::ForgetEffects => self.e.lock().live.effects = None,
@@ -719,6 +732,7 @@ impl Worker {
             self.beat.clear();
         }
         self.run_trial(&inputs, limits, got.then_some(dt), stale);
+        self.run_seek(&inputs, limits, got.then_some(dt), stale);
         // Регулятору карта видна вместе с памятью и горячей точкой, на экране остаётся ядро.
         let guarded = Inputs { gpu: inputs.gpu.map(|t| frame.gpu_worry().map_or(t, |w| w.max(t))), ..inputs };
         let hidden = guarded.gpu.zip(inputs.gpu).is_some_and(|(w, t)| w > t + 1.0 && inputs.cpu.is_none_or(|c| w > c));
@@ -728,7 +742,7 @@ impl Worker {
         let mut stalled = vec![];
         let helping = self.stall.values().any(|s| *s > STALL_AFTER);
         // После раскрутки и проверки железо ещё полминуты остывает или греется не само по себе.
-        self.odd = if helping || calib.is_some() || self.spin.is_some() || self.trial.is_some() { 40.0 } else { (self.odd - dt).max(0.0) };
+        self.odd = if helping || calib.is_some() || self.spin.is_some() || self.trial.is_some() || self.seek.is_some() { 40.0 } else { (self.odd - dt).max(0.0) };
         self.since_send += dt;
         // Раз в 10 секунд повторяем: после сна плата забывает указания.
         let again = (got || stale) && self.since_send >= 10.0;
@@ -741,7 +755,7 @@ impl Worker {
                 let mode = if stale { &Mode::Bios } else { preset.mode(&c.id) };
                 let testing = calib.as_ref().is_some_and(|x| x.0 == c.id);
                 let spinning = self.spin.as_ref().is_some_and(|s| s.0 == c.id);
-                let forced = self.trial.as_ref().and_then(|t| t.want(&c.id));
+                let forced = self.trial.as_ref().and_then(|t| t.want(&c.id)).or(self.seek.as_ref().and_then(|s| s.want(&c.id)));
                 // Сдвиг против биения живёт рядом с прибавкой человека, но в настройки не попадает.
                 let mut tuned = Fan { trim: fan.trim + self.beat.extra(&c.id), ..fan.clone() };
                 if cfg.maybe_cpu(&c.id) {
@@ -927,6 +941,7 @@ impl Worker {
         }
         live.wall = wall;
         live.trial = self.trial.as_ref().map(Trial::progress);
+        live.seek = self.seek.as_ref().map(Seek::progress);
         live.health = [self.health.trend(Chip::Cpu, today), self.health.trend(Chip::Gpu, today)];
         live.spinning = self.spin.as_ref().map(|s| s.0.clone());
         live.calib_queue = self.queue.as_ref().map(|q| (q.total - q.left.len(), q.total));
@@ -959,6 +974,50 @@ impl Worker {
             }
             Err(e) => self.note(format!("Замер не начат: {e}"), true),
         }
+    }
+
+    fn start_seek(&mut self) {
+        if self.calib.is_some() || self.trial.is_some() || self.seek.is_some() {
+            return self.note("Сейчас идёт другая проверка, дождитесь конца", false);
+        }
+        let made = {
+            let g = self.e.lock();
+            let limits = g.cfg.limits.unwrap_or_else(|| Limits::for_cpu(&g.live.info.cpu));
+            let board = g.live.frame.controls.iter().filter(|c| !c.is_gpu() && g.cfg.fans.get(&c.id).is_some_and(|f| f.place != Place::Pump));
+            let (live, blind): (Vec<_>, Vec<_>) = board.map(|c| c.id.clone()).partition(|id| g.cfg.sighted(id));
+            Seek::new(live, blind, &g.live.inputs, limits, self.persist)
+        };
+        match made {
+            Ok(s) => {
+                self.spin = None;
+                self.seek = Some(s);
+            }
+            Err(e) => self.note(format!("Поиск не начат: {e}"), true),
+        }
+    }
+
+    fn run_seek(&mut self, inp: &Inputs, l: Limits, dt: Option<f32>, stale: bool) {
+        let Some(s) = &mut self.seek else { return };
+        let next = match dt {
+            _ if stale => seek::Next::Fail("датчики замолчали"),
+            Some(dt) => s.step(inp, l, dt),
+            None => return,
+        };
+        let (text, bad) = match next {
+            seek::Next::Go => return,
+            seek::Next::Fail(e) => (format!("Поиск остановлен: {e}"), true),
+            seek::Next::Found(id) => {
+                let mut g = self.e.lock();
+                g.cfg.cooler_found(&id);
+                (format!("Кулер процессора нашёлся. Разъём теперь называется «{}»", g.cfg.fans.get(&id).map_or("", |f| &f.label)), false)
+            }
+            seek::Next::Nobody => {
+                self.e.lock().cfg.cooler_apart = true;
+                ("Ни один разъём платы не влияет на температуру процессора: кулер питается мимо них и крутится сам".into(), false)
+            }
+        };
+        self.seek = None;
+        self.note(text, bad);
     }
 
     fn run_trial(&mut self, inp: &Inputs, l: Limits, dt: Option<f32>, stale: bool) {
@@ -1461,6 +1520,31 @@ mod tests {
         assert!((a - b).abs() * 14.0 > 45.0, "{a} {b}");
         // В настройки сдвиг не попадает, а новый пресет начинает с нуля.
         assert_eq!(w.e.lock().cfg.fans["b"].trim, 0.0);
+    }
+
+    #[test]
+    fn cooler_is_found_by_heat() {
+        let (mut w, hw) = bench(&[("a", 10.0, 1500.0), ("b", 10.0, 1500.0), ("empty", 200.0, 0.0)], "bios");
+        go(&mut w, 2);
+        w.command(Cmd::Seek);
+        w.command(Cmd::Trial);
+        assert!(note(&w).contains("поиск кулера"));
+        // Процессор теплеет, только когда замедлен второй разъём.
+        let mut slowed = false;
+        for _ in 0..900 {
+            let slow = now(&hw, "b") == Some(20.0);
+            slowed |= now(&hw, "empty") == Some(20.0) && now(&hw, "a") == Some(100.0);
+            hw.0.lock().unwrap().cpu = Some(if slow { 62.0 } else { 55.0 });
+            go(&mut w, 1);
+        }
+        assert!(slowed && w.seek.is_none() && note(&w).contains("Кулер процессора нашёлся"));
+        assert_eq!(w.e.lock().cfg.fans["b"].place, Place::Cpu);
+        assert!(["a", "b", "empty"].iter().all(|id| now(&hw, id).is_none()), "после поиска всё вернулось BIOS");
+        w.command(Cmd::Seek);
+        go(&mut w, 1);
+        w.command(Cmd::CancelSeek);
+        go(&mut w, 1);
+        assert!(w.seek.is_none() && now(&hw, "b").is_none());
     }
 
     #[test]
