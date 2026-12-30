@@ -4,6 +4,7 @@ mod air;
 mod parts;
 mod rotor;
 mod scene;
+mod wind;
 
 use super::theme::*;
 use super::widgets::ease;
@@ -249,14 +250,6 @@ impl CaseView {
             heat: (cpu, gpu),
             tower: (!water).then_some(TOWER),
         };
-        let mut solids = vec![CARD, RAM];
-        if !water {
-            solids.push(TOWER);
-            solids.extend(flow.cpu.iter().map(|j| {
-                let c = j.fan.c;
-                bx((c.x - 12.0, c.x + 11.5), (c.y - 60.0, c.y + 60.0), (c.z - 60.0, c.z + 60.0))
-            }));
-        }
 
         // Под радиатором СЖО висят вентиляторы, поэтому показания ниже.
         let cpu_at = if water { mm(319.0, 190.0) } else { mm(306.0, 172.0) };
@@ -268,10 +261,10 @@ impl CaseView {
         // Без анимации поток стоит на месте, но виден.
         if animate {
             self.air.advance(dt, &flow);
-        } else if self.air.is_empty() {
-            (0..150).for_each(|_| self.air.advance(0.04, &flow));
+        } else {
+            self.air.still(&flow);
         }
-        self.air.draw(&mut s, &solids, &hush);
+        self.air.draw(&mut s, &hush);
         g.add(std::mem::take(&mut s.m));
         for r in focus.into_iter().flatten() {
             g.rect_stroke(r, 6.0, Stroke::new(2.0, CHAMBER_INK), StrokeKind::Outside);
@@ -436,34 +429,162 @@ mod tests {
         }
     }
 
-    /// Доля струек, которые входят в деталь не с той стороны: в карту снизу и сквозь пластины, в башню вдоль рёбер.
-    fn wrong(paths: &[Vec<V>], b: Bx, ok: impl Fn(V) -> bool) -> f32 {
-        let inside = |a: V| a.x > b.lo.x && a.x < b.hi.x && a.y > b.lo.y && a.y < b.hi.y && a.z > b.lo.z && a.z < b.hi.z;
-        let bad = |p: &&Vec<V>| p.windows(2).any(|w| inside(w[0]) != inside(w[1]) && !ok(if inside(w[0]) { w[1] } else { w[0] }));
-        paths.iter().filter(bad).count() as f32 / paths.len() as f32
+    fn sky(f: &Flow) -> (wind::Wind, Vec<Vec<(V, f32, f32)>>) {
+        let w = wind::Wind::new(f);
+        let p = air::paths(f, &w).into_iter().map(|p| p.p).collect();
+        (w, p)
+    }
+    fn all(f: &Flow) -> impl Iterator<Item = &Jet> {
+        [&f.inn, &f.out, &f.cpu, &f.gpu].into_iter().flatten()
+    }
+    /// Насколько глубоко точка внутри детали, мм. Снаружи меньше нуля.
+    fn deep(b: Bx, a: V) -> f32 {
+        [a.x - b.lo.x, b.hi.x - a.x, a.y - b.lo.y, b.hi.y - a.y, a.z - b.lo.z, b.hi.z - a.z].into_iter().fold(f32::MAX, f32::min)
+    }
+    /// Входит ли путь в деталь или выходит из неё не там, где можно. `ok` смотрит на ближайшую точку снаружи.
+    /// Скольжение по самой грани не считается ни тем ни другим.
+    fn wrong(p: &[(V, f32, f32)], b: Bx, ok: impl Fn(V) -> bool) -> bool {
+        let sure: Vec<(bool, V)> = p.iter().map(|a| (deep(b, a.0), a.0)).filter(|d| d.0 > 1.5 || d.0 < 0.1).map(|d| (d.0 > 1.5, d.1)).collect();
+        sure.windows(2).any(|w| w[0].0 != w[1].0 && !ok(if w[0].0 { w[1].1 } else { w[0].1 }))
     }
 
     #[test]
     fn air_goes_around_the_parts() {
         for (water, places) in builds() {
-            let paths = Air::default().sample(1000, &flow(water, &places));
-            let card = wrong(&paths, CARD, |o| o.x > CARD.lo.x && o.x < CARD.hi.x && o.z > CARD.lo.z);
-            let tower = if water { 0.0 } else { wrong(&paths, TOWER, |o| o.x <= TOWER.lo.x || o.x >= TOWER.hi.x) };
-            assert!(card < 0.03 && tower < 0.03, "{places:?}: карта {card}, башня {tower}");
+            let f = flow(water, &places);
+            for p in sky(&f).1 {
+                assert!(!p.iter().any(|a| deep(RAM, a.0) > 1.5), "{places:?}: память");
+                // Сверху у карты пластина, снизу кожух: только через вентиляторы, щели у торцов и прорези в планке.
+                let fan = |o: V| o.y < CARD.hi.y - 2.0 || o.x < CARD.lo.x || f.gpu.iter().any(|j| (o - j.fan.c).len() < j.fan.half * 1.2);
+                assert!(!wrong(&p, CARD, |o| o.y > CARD.lo.y - 0.1 && fan(o)), "{places:?}: карта");
+                // В башню только вдоль рёбер: спереди или сзади.
+                assert!(water || !wrong(&p, TOWER, |o| o.x < TOWER.lo.x + 3.0 || o.x > TOWER.hi.x - 3.0), "{places:?}: башня");
+                for (a, ..) in &p {
+                    let ok = (-0.1..=WIDTH + 0.1).contains(&a.x) && (-0.1..=DECK + 0.1).contains(&a.y) && (-0.1..=GLASS + 0.1).contains(&a.z);
+                    assert!(ok, "{places:?}: {a:?}");
+                }
+            }
         }
     }
 
     #[test]
-    fn air_never_passes_through_walls() {
+    fn air_is_born_and_ends_only_at_fans_and_openings() {
         for (water, places) in builds() {
-            let mut air = Air::default();
             let f = flow(water, &places);
-            for p in air.sample(400, &f) {
-                for a in &p {
-                    let ok = (-1.0..=WIDTH + 1.0).contains(&a.x) && (-1.0..=DECK + 1.0).contains(&a.y) && (-1.0..=GLASS + 1.0).contains(&a.z);
-                    assert!(ok, "{places:?}: {a:?}");
+            let paths = sky(&f).1;
+            assert!(paths.len() >= 5, "{places:?}: {}", paths.len());
+            for p in &paths {
+                for (a, ..) in [p[0], *p.last().unwrap()] {
+                    let wall = a.x.min(WIDTH - a.x).min(a.y) < 10.0;
+                    let fan = all(&f).any(|j| (a - j.fan.c).dot(j.fan.n).abs() < 45.0 && (a - j.fan.c).len() < j.fan.half * 1.5);
+                    assert!(wall || fan, "{places:?}: {a:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn air_never_goes_backwards_through_a_fan() {
+        for (water, places) in builds() {
+            let f = flow(water, &places);
+            for p in sky(&f).1 {
+                for j in all(&f) {
+                    let side = |a: V| (a - j.fan.c).dot(j.fan.n);
+                    assert!(!p.windows(2).any(|w| side(w[0].0) > 0.5 && side(w[1].0) < -0.5 && (w[1].0 - j.fan.c).len() < j.fan.r() * 0.95), "{places:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn as_much_air_leaves_as_enters() {
+        for (water, places) in builds() {
+            let f = flow(water, &places);
+            let (w, paths) = sky(&f);
+            let (inn, out) = w.through();
+            assert!(inn > 0.0 && (inn - out).abs() < inn * 0.02, "{places:?}: {inn} {out}");
+            assert!(w.slack < 0.01, "{places:?}: {}", w.slack);
+            // Лишнее уходит решётками, недостающее ими же приходит.
+            let sum = |j: &[Jet]| j.iter().map(|j| j.power * wind::area(&j.fan)).sum::<f32>();
+            let near = |a: V, j: &[Jet]| {
+                j.iter().any(|j| {
+                    let (o, d) = (a - j.fan.c, (a - j.fan.c).dot(j.fan.n));
+                    d.abs() < 45.0 && (o - j.fan.n * d).len() < j.fan.half * 1.05
+                })
+            };
+            let leaks = paths.iter().filter(|p| !near(p.last().unwrap().0, &f.out) && !near(p.last().unwrap().0, &f.cpu) && !near(p.last().unwrap().0, &f.gpu)).count();
+            let drawn = paths.iter().filter(|p| !near(p[0].0, &f.inn) && !near(p[0].0, &f.cpu) && !near(p[0].0, &f.gpu)).count();
+            if sum(&f.inn) > sum(&f.out) * 1.5 {
+                assert!(leaks > paths.len() / 6, "{places:?}: {leaks}");
+            }
+            if sum(&f.out) > sum(&f.inn) * 1.5 {
+                assert!(drawn > paths.len() / 6, "{places:?}: {drawn}");
+            }
+        }
+    }
+
+    #[test]
+    fn air_warms_only_in_hot_parts() {
+        for (water, places) in builds() {
+            let mut f = flow(water, &places);
+            f.heat = (0.6, 0.9);
+            let mut top = 0.0f32;
+            for p in sky(&f).1 {
+                // Кто ходит по кругу через кулер или карту, начинает уже тёплым.
+                let mut hot = f.cpu.iter().chain(&f.gpu).any(|j| (p[0].0 - j.fan.c).len() < j.fan.half * 1.5);
+                for w in p.windows(2) {
+                    hot |= w.iter().any(|a| deep(CARD, a.0) >= 0.0 || !water && deep(TOWER, a.0) >= 0.0);
+                    assert!(hot || w[1].1 == 0.0, "{places:?}: {w:?}");
+                    top = top.max(w[1].1);
+                }
+            }
+            assert!(top <= 0.9);
+            f.heat = (0.0, 0.0);
+            assert!(sky(&f).1.iter().flatten().all(|a| a.1 == 0.0));
+        }
+    }
+
+    #[test]
+    fn stopped_fans_blow_nothing() {
+        for (water, places) in builds() {
+            let mut f = flow(water, &places);
+            for j in [&mut f.inn, &mut f.out, &mut f.cpu, &mut f.gpu].into_iter().flatten() {
+                j.power = 0.0;
+            }
+            f.heat = (0.0, 0.0);
+            assert!(sky(&f).1.is_empty(), "{places:?}");
+            // Горячая карта без вентиляторов гонит воздух только вверх, и слабо.
+            f.heat = (0.0, 1.0);
+            let paths = sky(&f).1;
+            assert!(paths.len() < 12, "{places:?}: {}", paths.len());
+            assert!(paths.iter().all(|p| p.last().unwrap().0.y < p[0].0.y + 1.0), "{places:?}");
+        }
+        // Из двух передних крутится один: второй не дует.
+        let mut f = flow(false, &[Place::Cpu, Place::Rear, Place::Front, Place::Front]);
+        f.inn[1].power = 0.0;
+        let (c, h) = (f.inn[1].fan.c, f.inn[1].fan.half);
+        assert!(!sky(&f).1.iter().any(|p| (p[0].0 - c).len() < h));
+    }
+
+    /// Время кадра. Запуск: cargo test --release frame_time -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn frame_time() {
+        for (water, places) in builds() {
+            let f = flow(water, &places);
+            let mut air = Air::default();
+            air.still(&f);
+            let now = std::time::Instant::now();
+            for _ in 0..600 {
+                air.advance(0.016, &f);
+                let mut s = Draft::new(Pos2::ZERO, 1.4);
+                air.draw(&mut s, &[Rect::from_min_size(pos2(400.0, 200.0), vec2(120.0, 110.0)), Rect::from_min_size(pos2(40.0, 330.0), vec2(250.0, 34.0))]);
+                std::hint::black_box(&s.m);
+            }
+            let frame = now.elapsed().as_secs_f32() / 600.0 * 1e6;
+            let now = std::time::Instant::now();
+            Air::default().still(&f);
+            println!("{frame:4.0} мкс, поле {:3.0} мс {places:?}", now.elapsed().as_secs_f32() * 1e3);
         }
     }
 }
