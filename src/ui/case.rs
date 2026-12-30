@@ -1,0 +1,469 @@
+//! Корпус сквозь боковое стекло: задняя стенка слева, передняя справа, плата за железом.
+//! Детали стоят в миллиметрах на своих местах, поэтому вентиляторы, воздух и тени живут в одной перспективе.
+mod air;
+mod parts;
+mod rotor;
+mod scene;
+
+use super::theme::*;
+use super::widgets::ease;
+use crate::config::{Config, Fan, Place};
+use crate::engine::Live;
+use crate::hw::Control;
+use air::{Air, Flow, Jet, heat_color};
+use eframe::egui::*;
+use parts::*;
+use rotor::{Kind, Look, Rotor};
+use scene::*;
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+
+/// Корпус вместе со стенками и ножками, мм.
+const OUTER: Rect = Rect { min: pos2(-14.0, -13.0), max: pos2(534.0, 451.0) };
+
+#[derive(Default)]
+pub struct CaseView {
+    /// Угол и сглаженные обороты: датчик приходит раз в секунду, а крутиться надо плавно.
+    spin: HashMap<String, (f32, f32)>,
+    air: Air,
+}
+
+/// Куда человек нажал, когда показывает, где крутится вентилятор.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    At(Place),
+    /// Вентилятор карты, считая от задней стенки с нуля.
+    Card(usize),
+}
+
+/// Начало номера у вентиляторов, которых плата не видит.
+const FREE: &str = "free/";
+
+/// С какой скоростью крутить на схеме. Без датчика судим по команде.
+fn pace(c: &Control, f: &Fan) -> f32 {
+    match (f.blind, c.value) {
+        (false, _) => c.rpm.unwrap_or(0.0),
+        (true, Some(p)) => p * 13.0,
+        (true, None) => 800.0,
+    }
+}
+
+fn hotness(t: Option<f32>) -> f32 {
+    t.map_or(0.0, |t| ((t - 36.0) / 50.0).clamp(0.0, 1.0))
+}
+
+/// Места для `n` вентиляторов в ряд от `a` до `b`, не больше `max` в поперечнике.
+fn row(n: usize, a: V, b: V, max: f32) -> impl Iterator<Item = (V, f32)> {
+    let half = max.min((b - a).len() / n.max(1) as f32 - 2.0) / 2.0;
+    (0..n).map(move |i| (a + (b - a) * ((i as f32 + 0.5) / n as f32), half))
+}
+
+/// Где и какой стоит вентилятор номер `i` из `n` на своём месте.
+fn mount(place: Place, i: usize, n: usize, water: bool) -> Rotor {
+    let at = |a, b, max| row(n, a, b, max).nth(i).unwrap();
+    let (left, up) = (v(-1.0, 0.0, 0.0), v(0.0, -1.0, 0.0));
+    match place {
+        Place::Front => {
+            // Один или два спереди обычно большие, на всю высоту.
+            let (c, h) = at(v(487.0, 2.0, 98.0), v(487.0, 353.0, 98.0), if n < 3 { 180.0 } else { 140.0 });
+            Rotor::new(c, left, h, Kind::Case)
+        }
+        Place::Rear => {
+            let (c, h) = at(v(13.0, 34.0, 118.0), v(13.0, 200.0, 118.0), 122.0);
+            Rotor::new(c, left, h, Kind::Case)
+        }
+        // Под радиатором СЖО вентиляторы висят ниже.
+        Place::Top => {
+            let y = if water { 40.0 } else { 13.0 };
+            let (c, h) = at(v(96.0, y, 109.0), v(470.0, y, 109.0), 122.0);
+            Rotor::new(c, up, h, Kind::Case)
+        }
+        // На кожухе они наклонены к видеокарте и к стеклу.
+        Place::Bottom => {
+            let (c, h) = at(v(70.0, 318.0, 110.0), v(466.0, 318.0, 110.0), 116.0);
+            Rotor::new(c, v(0.0, -0.87, 0.493), h, Kind::Case)
+        }
+        // Первый дует в рёбра спереди, второй вытягивает сзади, остальные встают впереди.
+        Place::Cpu => {
+            let x = match i {
+                0 => TOWER.hi.x + 13.5,
+                1 => TOWER.lo.x - 13.5,
+                i => TOWER.hi.x + 13.5 + 26.0 * (i as f32 - 1.0),
+            };
+            Rotor::new(v(x, 116.0, 108.0), left, 60.0, Kind::Case)
+        }
+        Place::Pump => {
+            let (c, h) = at(v(SOCKET.x, SOCKET.y - 34.0, 58.0), v(SOCKET.x, SOCKET.y + 34.0, 58.0), 60.0);
+            Rotor::new(c, v(0.0, 0.0, 1.0), h, Kind::Pump)
+        }
+        Place::Gpu => {
+            let (c, h) = at(v(10.0, CARD.hi.y, 79.0), v(308.0, CARD.hi.y, 79.0), 112.0);
+            Rotor::new(c, up, h, Kind::Card)
+        }
+    }
+}
+
+impl CaseView {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, live: &Live, cfg: &Config, selected: &mut Option<String>, step: Option<f32>, asked: Option<&str>) -> Option<Spot> {
+        let p = pal(ui);
+        let g = ui.painter_at(rect);
+        let (animate, dt) = (step.is_some(), step.unwrap_or(0.0));
+
+        // Корпус держит пропорции и стоит по центру.
+        let k = (rect.width() / OUTER.width()).min(rect.height() / OUTER.height());
+        let org = rect.center() - OUTER.center().to_vec2() * k;
+        let mm = |x: f32, y: f32| org + vec2(x, y) * k;
+        let mut s = Draft::new(org, k);
+
+        // Передние мимо платы: их видит только человек, поэтому крутим с обычной скоростью.
+        let mut cards = cfg.fans.clone();
+        let ghosts: Vec<Control> = (0..cfg.hidden_front()).map(|i| Control { id: format!("{FREE}{i}"), ..Default::default() }).collect();
+        for c in &ghosts {
+            let label = "Передний. Плата не видит его обороты.\nСколько их на самом деле, можно указать справа, в «Где какой вентилятор»".into();
+            cards.insert(c.id.clone(), Fan { label, place: Place::Front, min: 0.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: true, count: 1, spots: 0 });
+        }
+        let cards = &cards;
+        let seen: Vec<&Control> = live.frame.controls.iter().chain(&ghosts).filter(|c| cards.get(&c.id).is_some_and(|f| f.seen)).collect();
+        for c in &seen {
+            let rpm = pace(c, &cards[&c.id]);
+            let s = self.spin.entry(c.id.clone()).or_insert((c.id.len() as f32, if animate { 0.0 } else { rpm }));
+            s.1 += (rpm - s.1) * if animate { (dt * 2.2).min(1.0) } else { 1.0 };
+            // Настоящие 25 оборотов в секунду слились бы в пятно, поэтому замедляем, но разницу сохраняем.
+            s.0 = (s.0 + dt * s.1 / 60.0 * 0.055 * TAU) % TAU;
+        }
+
+        let water = seen.iter().any(|c| cards[&c.id].place == Place::Pump);
+        // У СЖО разъём процессора крутит вентиляторы радиатора под крышей.
+        let stand = |c: &Control| match cards[&c.id].place {
+            Place::Cpu if water => Place::Top,
+            p => p,
+        };
+        // Порядок мест и есть порядок рисования: от дальних к ближним.
+        let mut fans: Vec<(&Control, Place, Rotor)> = vec![];
+        // Который по счёту вентилятор на своём разъёме.
+        let mut copies = vec![];
+        for place in [Place::Rear, Place::Top, Place::Front, Place::Pump, Place::Cpu, Place::Gpu, Place::Bottom] {
+            if place == Place::Gpu {
+                // Про эти вентиляторы известно точно, какой где. Остальные встают на свободные места.
+                let on = || seen.iter().copied().filter(|c| stand(c) == Place::Gpu);
+                let mut here: Vec<(usize, usize, &Control)> = on().flat_map(|c| cards[&c.id].spots().enumerate().map(move |(k, i)| (i, k, c))).collect();
+                for c in on().filter(|c| cards[&c.id].spots == 0) {
+                    for k in 0..cards[&c.id].count() {
+                        let i = (0..).find(|i| here.iter().all(|h| h.0 != *i)).unwrap();
+                        here.push((i, k, c));
+                    }
+                }
+                here.sort_by_key(|h| h.0);
+                let n = here.last().map_or(0, |h| h.0 + 1);
+                copies.extend(here.iter().map(|h| h.1));
+                fans.extend(here.iter().map(|(i, _, c)| (*c, place, mount(place, *i, n, water))));
+                continue;
+            }
+            let here: Vec<(usize, &Control)> = (0..3).flat_map(|k| seen.iter().copied().filter(move |c| cards[&c.id].count() > k).map(move |c| (k, c))).filter(|(_, c)| stand(c) == place).collect();
+            copies.extend(here.iter().map(|x| x.0));
+            fans.extend(here.iter().enumerate().map(|(i, (_, c))| (*c, place, mount(place, i, here.len(), water))));
+        }
+        // Второй вентилятор кулера стоит за рёбрами: нажимается только его видимый край.
+        let shown = |s: &Draft, r: &Rotor| {
+            let mut b = r.bounds(s);
+            if !water && r.kind == Kind::Case && r.c.x < TOWER.lo.x && r.c.x > 40.0 && r.n.x != 0.0 {
+                b.max.x = s.at(v(TOWER.lo.x, SOCKET.y, TOWER.hi.z)).x;
+                b.max.y = s.at(v(TOWER.lo.x, TOWER.hi.y, TOWER.hi.z)).y;
+            }
+            b
+        };
+        let (looks, focus): (Vec<Look>, Vec<Option<Rect>>) = fans.iter().zip(&copies).map(|((c, _, r), k)| self.touch(ui, shown(&s, r), (c, *k), &cards[&c.id], live.stalled.contains(&c.id), selected)).unzip();
+
+        let soft = |name: &str, v: f32| ease(ui, Id::unique(("case", name)), v, 0.9);
+        let i = &live.inputs;
+        let (cpu, gpu) = (soft("cpu", hotness(i.cpu)), soft("gpu", hotness(i.gpu)));
+
+        let foot = if ui.visuals().dark_mode { lit(p.raised, 0.62) } else { p.ink };
+        for x in [38.0, 404.0] {
+            g.rect_filled(Rect::from_min_max(mm(x, 434.0), mm(x + 58.0, 451.0)), 3.0 * k, foot);
+        }
+        g.rect(Rect::from_min_max(mm(-13.0, -12.0), mm(533.0, 437.0)), 11.0 * k, p.raised, Stroke::new(1.5, p.ink), StrokeKind::Middle);
+
+        shell(&mut s, p.raised, p.ink);
+        room(&mut s);
+        board(&mut s);
+        // Горячее железо подсвечивает стенки изнутри.
+        let light = |h: f32| {
+            let c = heat_color(h).gamma_multiply(0.08 + 0.30 * h);
+            Color32::from_rgba_premultiplied(c.r(), c.g(), c.b(), c.a() / 4)
+        };
+        s.glow(v(110.0, 120.0, 1.0), v(190.0, 0.0, 0.0), v(0.0, 150.0, 0.0), light(cpu));
+        s.glow(v(170.0, 290.0, 1.0), v(230.0, 0.0, 0.0), v(0.0, 78.0, 0.0), light(gpu).gamma_multiply(0.45));
+
+        let draw = |s: &mut Draft, want: &[Place]| {
+            for ((_, place, r), l) in fans.iter().zip(&looks) {
+                if want.contains(place) {
+                    r.draw(s, l);
+                }
+            }
+        };
+        if water {
+            draw(&mut s, &[Place::Rear, Place::Front]);
+            memory(&mut s);
+            water_loop(&mut s);
+            draw(&mut s, &[Place::Top, Place::Pump]);
+        } else {
+            draw(&mut s, &[Place::Rear, Place::Top, Place::Front]);
+            // Тяга сзади башни прячется за рёбрами, поэтому рисуется раньше них.
+            let blowers: Vec<_> = fans.iter().zip(&looks).filter(|(f, _)| f.1 == Place::Cpu).collect();
+            if let Some((f, l)) = blowers.get(1) {
+                f.2.draw(&mut s, l);
+            }
+            tower(&mut s, cpu);
+            if blowers.len() > 1 {
+                clips(&mut s, false);
+            }
+            for (i, (f, l)) in blowers.iter().enumerate().filter(|(i, _)| *i != 1) {
+                f.2.draw(&mut s, l);
+                if i == 0 {
+                    clips(&mut s, true);
+                }
+            }
+            memory(&mut s);
+        }
+        card(&mut s, gpu);
+        draw(&mut s, &[Place::Gpu]);
+        card_power(&mut s);
+        draw(&mut s, &[Place::Bottom]);
+        shroud(&mut s);
+
+        let jets = |want: &[Place]| -> Vec<Jet> {
+            fans.iter()
+                .filter(|f| want.contains(&f.1))
+                .map(|(c, _, fan)| {
+                    let top = cards[&c.id].max_rpm.unwrap_or(1500.0).max(400.0);
+                    Jet { fan: *fan, power: (self.spin[&c.id].1 / top).clamp(0.0, 1.0) }
+                })
+                .collect()
+        };
+        let flow = Flow {
+            inn: jets(&[Place::Front, Place::Bottom]),
+            out: jets(&[Place::Rear, Place::Top]),
+            cpu: jets(&[Place::Cpu]),
+            gpu: jets(&[Place::Gpu]),
+            heat: (cpu, gpu),
+            tower: (!water).then_some(TOWER),
+        };
+        let mut solids = vec![CARD, RAM];
+        if !water {
+            solids.push(TOWER);
+            solids.extend(flow.cpu.iter().map(|j| {
+                let c = j.fan.c;
+                bx((c.x - 12.0, c.x + 11.5), (c.y - 60.0, c.y + 60.0), (c.z - 60.0, c.z + 60.0))
+            }));
+        }
+
+        // Под радиатором СЖО висят вентиляторы, поэтому показания ниже.
+        let cpu_at = if water { mm(319.0, 190.0) } else { mm(306.0, 172.0) };
+        let gpu_at = s.at(v(20.0, 240.5, CARD.hi.z));
+        let hush = [
+            Rect::from_min_size(cpu_at - vec2(0.0, 44.0) * k, vec2(104.0, 92.0) * k),
+            Rect::from_min_size(gpu_at - vec2(0.0, 12.0) * k, vec2(190.0, 24.0) * k),
+        ];
+        // Без анимации поток стоит на месте, но виден.
+        if animate {
+            self.air.advance(dt, &flow);
+        } else if self.air.is_empty() {
+            (0..150).for_each(|_| self.air.advance(0.04, &flow));
+        }
+        self.air.draw(&mut s, &solids, &hush);
+        g.add(std::mem::take(&mut s.m));
+        for r in focus.into_iter().flatten() {
+            g.rect_stroke(r, 6.0, Stroke::new(2.0, CHAMBER_INK), StrokeKind::Outside);
+        }
+
+        // Обороты под каждым вентилятором, если им есть место.
+        if k > 0.8 && asked.is_none() {
+            for ((c, place, r), copy) in fans.iter().zip(&copies) {
+                // На одном разъёме обороты одни на всех, повторять их незачем.
+                if *copy > 0 || c.id.starts_with(FREE) {
+                    continue;
+                }
+                let b = shown(&s, r);
+                let v = c.rpm.unwrap_or(0.0);
+                let label = if cards[&c.id].blind { format!("{:.0}%", c.value.unwrap_or(0.0)) } else if v < 1.0 { "стоит".into() } else { format!("{:.0} об/мин", ease(ui, Id::unique(("case-rpm", &c.id)), v, 0.8)) };
+                let job = ui.painter().layout_no_wrap(label, bold(13.0), CHAMBER_INK);
+                // У карты вентилятор лежит, подпись под ним. У стоячих она поверх нижнего края рамки.
+                let at = if *place == Place::Gpu { b.center_bottom() + vec2(0.0, 9.0) } else { b.center_bottom() - vec2(0.0, 6.0) };
+                let half = job.size() / 2.0 + vec2(5.0, 1.0);
+                let at = at.clamp(rect.min + half, rect.max - half);
+                g.rect_filled(Rect::from_center_size(at, half * 2.0), 3.0, CHAMBER.gamma_multiply(0.82));
+                g.galley(at - job.size() / 2.0, job, CHAMBER_INK);
+            }
+        }
+
+        // Показания стоят у самого железа: у процессора рядом с башней, у карты на её торце.
+        let small = |s: f32| (s * k).max(12.0);
+        let grade = |t: Option<f32>, name: &str| {
+            let t = t.map(|t| soft(name, t));
+            (t.map_or("–".into(), |t| format!("{t:.0}°")), heat_color(hotness(t)).lerp_to_gamma(CHAMBER_INK, 0.25))
+        };
+        let (t, c) = grade(i.cpu, "cpu-t");
+        g.text(cpu_at - vec2(0.0, 24.0) * k, Align2::LEFT_BOTTOM, "Процессор", bold(small(14.5)), CHAMBER_INK);
+        g.text(cpu_at, Align2::LEFT_CENTER, t, num(54.0 * k), c);
+        g.text(cpu_at + vec2(0.0, 22.0) * k, Align2::LEFT_TOP, format!("загрузка {:.0}%", i.cpu_load), text(small(13.0)), CHAMBER_MUTED);
+
+        let (t, c) = grade(i.gpu, "gpu-t");
+        let r = g.text(gpu_at, Align2::LEFT_CENTER, "Видео", bold(small(14.5)), CHAMBER_INK);
+        let r = g.text(pos2(r.right() + 9.0 * k, gpu_at.y), Align2::LEFT_CENTER, t, num(31.0 * k), c);
+        g.text(pos2(r.right() + 9.0 * k, gpu_at.y), Align2::LEFT_CENTER, format!("загрузка {:.0}%", i.gpu_load), text(small(13.0)), CHAMBER_MUTED);
+
+        let deck = mm(20.0, (DECK + FLOOR) / 2.0);
+        if seen.is_empty() {
+            g.text(deck, Align2::LEFT_CENTER, "Вентиляторы пока не найдены", text(small(17.0)), CHAMBER_INK);
+        } else if let Some(w) = live.wall.or(live.history.back().and_then(|s| s.watts)) {
+            // Ваттметр в розетке показывает вдвое больше чипов: прямо говорим, что посчитано.
+            let what = match (live.wall, i.cpu_w, i.gpu_w) {
+                (Some(_), ..) => "от розетки, примерно",
+                (_, Some(_), Some(_)) => "только процессор и видеокарта",
+                (_, Some(_), _) => "только процессор",
+                _ => "только видеокарта",
+            };
+            let r = g.text(deck, Align2::LEFT_CENTER, format!("{:.0} Вт", soft("watts", w)), num(30.0 * k), CHAMBER_INK);
+            let r = r | g.text(pos2(r.right() + 10.0 * k, r.center().y + 2.0 * k), Align2::LEFT_CENTER, what, text(small(13.0)), CHAMBER_MUTED);
+            let tip = ui.interact(r, Id::unique("watts-tip"), Sense::hover());
+            if live.wall.is_none() {
+                tip.on_hover_text("Ваттметр в розетке покажет больше: сюда не входят плата, память, диски, монитор и потери блока питания.\nЕсли он у вас есть, сверьте показания на странице «Энергия», и здесь будет расход от розетки.");
+            }
+        }
+
+        // Человек показывает, где крутится вентилятор: обводим места, куда можно нажать.
+        let who = asked.and_then(|id| cards.get(id))?;
+        let area = |place, n: usize| (0..n).map(|i| mount(place, i, n, water).bounds(&s)).reduce(|a, b| a | b).unwrap();
+        let spots: Vec<(Spot, Rect, String, bool)> = if who.place == Place::Gpu {
+            let n = fans.iter().filter(|f| f.1 == Place::Gpu).count();
+            (0..n).map(|i| (Spot::Card(i), mount(Place::Gpu, i, n, water).bounds(&s), (i + 1).to_string(), who.spots >> i & 1 == 1)).collect()
+        } else {
+            let list = [(Place::Rear, 1, "сзади"), (Place::Top, 3, "сверху"), (Place::Front, 2, "спереди"), (Place::Bottom, 3, "снизу"), (Place::Cpu, 1, "кулер")];
+            list.into_iter().filter(|x| !water || x.0 != Place::Cpu).map(|(pl, n, name)| (Spot::At(pl), area(pl, n), name.to_string(), who.place == pl)).collect()
+        };
+        let mut hit = None;
+        for (spot, r, name, on) in spots {
+            let r = Rect::from_center_size(r.center(), r.size().max(Vec2::splat(30.0))).expand(3.0).intersect(rect);
+            let resp = ui.interact(r, Id::unique(("spot", &name)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &name));
+            let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered() || resp.has_focus(), 0.12);
+            g.rect_filled(r, 7.0, p.signal.gamma_multiply(if on { 0.30 } else { 0.06 } + 0.22 * hover));
+            g.rect_stroke(r, 7.0, Stroke::new(1.5 + hover, p.signal), StrokeKind::Inside);
+            let job = g.layout_no_wrap(name, bold(15.0), if on { p.on_signal } else { CHAMBER_INK });
+            let half = job.size() / 2.0 + vec2(7.0, 2.0);
+            let at = r.center().clamp(rect.min + half, rect.max - half);
+            g.rect_filled(Rect::from_center_size(at, half * 2.0), 4.0, if on { p.signal } else { CHAMBER.gamma_multiply(0.9) });
+            g.galley(at - job.size() / 2.0, job, CHAMBER_INK);
+            if resp.clicked() {
+                hit = Some(spot);
+            }
+        }
+        hit
+    }
+
+    /// Нажатие, подсказка и фокус. Область не меньше 28 точек, даже если вентилятор виден почти с торца.
+    fn touch(&self, ui: &Ui, seen: Rect, (ctl, copy): (&Control, usize), fan: &Fan, stalled: bool, selected: &mut Option<String>) -> (Look, Option<Rect>) {
+        let p = pal(ui);
+        let (angle, rpm) = self.spin[&ctl.id];
+        let hit = Rect::from_center_size(seen.center(), seen.size().max(Vec2::splat(28.0)));
+        let resp = ui.interact(hit, Id::unique(("fan", &ctl.id, copy)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let label = &fan.label;
+        let free = ctl.id.starts_with(FREE);
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+        if resp.clicked() && !free {
+            *selected = Some(ctl.id.clone());
+        }
+        let focus = resp.has_focus().then(|| hit.expand(3.0));
+        let look = Look {
+            angle,
+            rpm,
+            part: ease(ui, resp.id.with("pct"), ctl.value.unwrap_or(0.0) / 100.0, 0.8),
+            on: ui.ctx().animate_bool_with_time(resp.id.with("on"), selected.as_deref() == Some(&ctl.id), 0.16),
+            hover: ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12),
+            stalled,
+            signal: p.signal,
+            on_signal: p.on_signal,
+            hot: p.hot,
+        };
+        if free {
+            resp.on_hover_text(label);
+            return (look, focus);
+        }
+        let now = ctl.rpm.unwrap_or(0.0);
+        let s = if fan.blind { "обороты плате не видны".to_string() } else if stalled { "не крутится, хотя должен".to_string() } else if now < 1.0 { "стоит".into() } else { format!("{now:.0} об/мин") };
+        let pair = if fan.count() > 1 { "\nНа одном проводе с соседом, поэтому крутятся вместе" } else { "" };
+        resp.on_hover_text(format!("{label}\n{s}, {:.0}%{pair}", ctl.value.unwrap_or(0.0)));
+        (look, focus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сборки от одного вентилятора до полного корпуса.
+    fn builds() -> Vec<(bool, Vec<Place>)> {
+        use Place::*;
+        vec![
+            (false, vec![Cpu]),
+            (false, vec![Rear, Front, Gpu, Gpu]),
+            (false, vec![Cpu, Rear]),
+            (false, vec![Cpu, Rear, Front, Gpu]),
+            (false, vec![Cpu, Cpu, Rear, Front, Front, Gpu, Gpu]),
+            (false, vec![Rear, Top, Top, Front, Front, Front, Cpu, Gpu, Gpu, Gpu, Bottom, Bottom, Bottom]),
+            (true, vec![Pump, Top, Top, Top, Rear, Front, Front, Gpu]),
+            (true, vec![Pump, Top, Bottom, Bottom, Gpu, Gpu]),
+        ]
+    }
+
+    fn flow(water: bool, places: &[Place]) -> Flow {
+        let jets = |want: &[Place]| -> Vec<Jet> {
+            want.iter()
+                .flat_map(|w| {
+                    let n = places.iter().filter(|p| *p == w).count();
+                    (0..n).map(|i| Jet { fan: mount(*w, i, n, water), power: 0.7 }).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        Flow {
+            inn: jets(&[Place::Front, Place::Bottom]),
+            out: jets(&[Place::Rear, Place::Top]),
+            cpu: jets(&[Place::Cpu]),
+            gpu: jets(&[Place::Gpu]),
+            heat: (0.5, 0.5),
+            tower: (!water).then_some(TOWER),
+        }
+    }
+
+    /// Доля струек, которые входят в деталь не с той стороны: в карту снизу и сквозь пластины, в башню вдоль рёбер.
+    fn wrong(paths: &[Vec<V>], b: Bx, ok: impl Fn(V) -> bool) -> f32 {
+        let inside = |a: V| a.x > b.lo.x && a.x < b.hi.x && a.y > b.lo.y && a.y < b.hi.y && a.z > b.lo.z && a.z < b.hi.z;
+        let bad = |p: &&Vec<V>| p.windows(2).any(|w| inside(w[0]) != inside(w[1]) && !ok(if inside(w[0]) { w[1] } else { w[0] }));
+        paths.iter().filter(bad).count() as f32 / paths.len() as f32
+    }
+
+    #[test]
+    fn air_goes_around_the_parts() {
+        for (water, places) in builds() {
+            let paths = Air::default().sample(1000, &flow(water, &places));
+            let card = wrong(&paths, CARD, |o| o.x > CARD.lo.x && o.x < CARD.hi.x && o.z > CARD.lo.z);
+            let tower = if water { 0.0 } else { wrong(&paths, TOWER, |o| o.x <= TOWER.lo.x || o.x >= TOWER.hi.x) };
+            assert!(card < 0.03 && tower < 0.03, "{places:?}: карта {card}, башня {tower}");
+        }
+    }
+
+    #[test]
+    fn air_never_passes_through_walls() {
+        for (water, places) in builds() {
+            let mut air = Air::default();
+            let f = flow(water, &places);
+            for p in air.sample(400, &f) {
+                for a in &p {
+                    let ok = (-1.0..=WIDTH + 1.0).contains(&a.x) && (-1.0..=DECK + 1.0).contains(&a.y) && (-1.0..=GLASS + 1.0).contains(&a.z);
+                    assert!(ok, "{places:?}: {a:?}");
+                }
+            }
+        }
+    }
+}

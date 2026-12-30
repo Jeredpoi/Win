@@ -1,0 +1,57 @@
+name: Сборка
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверки
+        run: cargo test --locked
+      - name: Программа
+        run: cargo build --release --locked
+      - name: Помощник датчиков
+        run: dotnet build sensor -c Release -o dist/sensor
+      - name: Собрать папку
+        shell: bash
+        run: |
+          cp target/release/tyaga.exe README.md THIRD-PARTY.md dist/
+          rm -f dist/sensor/*.pdb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tyaga-windows
+          path: dist
+
+  # Новая версия в Cargo.toml попала в main: выпускаем её, и «Тяга» обновится у всех сама.
+  release:
+    needs: windows
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tyaga-windows
+          path: out/Tyaga
+      - name: Выпустить
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if gh release view "v$v" >/dev/null 2>&1; then
+            echo "::notice::v$v уже выпущена. Чтобы выпустить новую, поднимите version в Cargo.toml"
+            exit 0
+          fi
+          (cd out && zip -qr ../Tyaga-win64.zip Tyaga)
+          gh release create "v$v" Tyaga-win64.zip --target "$GITHUB_SHA" --title "Тяга $v" --generate-notes

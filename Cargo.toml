@@ -1,0 +1,36 @@
+[package]
+name = "tyaga"
+version = "0.3.0"
+edition = "2024"
+description = "Управление вентиляторами и системой для Windows"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+sysinfo = "0.40.5"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.29.0"
+raw-window-handle = "0.6"
+winreg = "0.56.0"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_System_Threading", "Win32_System_Shutdown", "Win32_System_Power",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Security", "Win32_System_SystemInformation",
+  "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Services", "Win32_System_Com",
+  "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem", "Win32_System_Environment", "Win32_System_RemoteDesktop", "Win32_System_WindowsProgramming",
+  "Win32_System_LibraryLoader",
+] }
+# Та же версия, что уже тянет sysinfo. Нужна ради COM: Планировщик иначе не спросить.
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
