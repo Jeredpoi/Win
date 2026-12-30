@@ -1,6 +1,6 @@
 [package]
 name = "tyaga"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Управление вентиляторами и системой для Windows"
 license = "MIT"

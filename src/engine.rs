@@ -653,13 +653,11 @@ impl Worker {
             g.live.link = link.clone();
             if let Some(f) = fresh {
                 let frozen = self.frozen.check(&f, self.since_step + dt);
-                for c in &f.controls {
-                    g.cfg.meet(c);
-                }
+                g.cfg.settle(&f.controls);
                 self.uneven = if g.cfg.guess_card(&f.controls) { self.uneven + 1 } else { 0 };
                 if self.uneven >= 15 {
                     let ids: Vec<String> = f.controls.iter().filter(|c| c.is_gpu()).map(|c| c.id.clone()).collect();
-                    g.cfg.share_fans(&ids, 3);
+                    g.cfg.share_card(&ids, 3);
                 }
                 g.live.inputs.cpu = f.cpu_temp().filter(|_| !frozen);
                 g.live.inputs.gpu = f.gpu_temp();

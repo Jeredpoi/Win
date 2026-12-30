@@ -108,7 +108,7 @@ impl Desk {
             };
             for i in 0..3 {
                 let place = [if self.pc.unnamed { Place::Rear } else { Place::Cpu }, Place::Gpu, Place::Front][i];
-                let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: self.pc.can_stop || i == 1, seen: true, avoid: None, trim: 0.0, blind: false, count: 1 };
+                let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: self.pc.can_stop || i == 1, seen: true, avoid: None, trim: 0.0, blind: false, count: 1, spots: 0 };
                 let ctx = Ctx { smart: &self.smart, fan: &fan, inp: &inp, frame: &Frame::default(), limits: self.limits, dt: 1.0, help: false, learn: true, taken: false };
                 let was = self.st[i].panicking();
                 let out = self.st[i].step(&self.mode, &mut self.mem[i], &ctx);
@@ -286,7 +286,7 @@ fn hot_drive_calls_case_fans() {
     let smart = Preset::builtin()[1].smart;
     let run = |place, disk| {
         let (mut st, mut mem) = (FanState::default(), Learned::default());
-        let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: true, seen: true, avoid: None, trim: 0.0, blind: false, count: 1 };
+        let fan = Fan { label: String::new(), place, min: 0.0, max_rpm: None, can_stop: true, seen: true, avoid: None, trim: 0.0, blind: false, count: 1, spots: 0 };
         let inp = Inputs { cpu: Some(42.0), cpu_w: Some(25.0), disk: Some(disk), ..Default::default() };
         let mut out = None;
         for _ in 0..200 {

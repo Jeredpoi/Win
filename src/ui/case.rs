@@ -28,6 +28,14 @@ pub struct CaseView {
     air: Air,
 }
 
+/// Куда человек нажал, когда показывает, где крутится вентилятор.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    At(Place),
+    /// Вентилятор карты, считая от задней стенки с нуля.
+    Card(usize),
+}
+
 /// Начало номера у вентиляторов, которых плата не видит.
 const FREE: &str = "free/";
 
@@ -96,7 +104,7 @@ fn mount(place: Place, i: usize, n: usize, water: bool) -> Rotor {
 }
 
 impl CaseView {
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, live: &Live, cfg: &Config, selected: &mut Option<String>, step: Option<f32>) {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, live: &Live, cfg: &Config, selected: &mut Option<String>, step: Option<f32>, asked: Option<&str>) -> Option<Spot> {
         let p = pal(ui);
         let g = ui.painter_at(rect);
         let (animate, dt) = (step.is_some(), step.unwrap_or(0.0));
@@ -111,8 +119,8 @@ impl CaseView {
         let mut cards = cfg.fans.clone();
         let ghosts: Vec<Control> = (0..cfg.hidden_front()).map(|i| Control { id: format!("{FREE}{i}"), ..Default::default() }).collect();
         for c in &ghosts {
-            let label = "Передний. Плата не видит его обороты.\nСколько их на самом деле, можно указать справа, в «Схема ПК»".into();
-            cards.insert(c.id.clone(), Fan { label, place: Place::Front, min: 0.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: true, count: 1 });
+            let label = "Передний. Плата не видит его обороты.\nСколько их на самом деле, можно указать справа, в «Где какой вентилятор»".into();
+            cards.insert(c.id.clone(), Fan { label, place: Place::Front, min: 0.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: true, count: 1, spots: 0 });
         }
         let cards = &cards;
         let seen: Vec<&Control> = live.frame.controls.iter().chain(&ghosts).filter(|c| cards.get(&c.id).is_some_and(|f| f.seen)).collect();
@@ -135,7 +143,22 @@ impl CaseView {
         // Который по счёту вентилятор на своём разъёме.
         let mut copies = vec![];
         for place in [Place::Rear, Place::Top, Place::Front, Place::Pump, Place::Cpu, Place::Gpu, Place::Bottom] {
-            // Соседи по разъёму стоят через одного: у карты с двумя каналами это как раз крайние.
+            if place == Place::Gpu {
+                // Про эти вентиляторы известно точно, какой где. Остальные встают на свободные места.
+                let on = || seen.iter().copied().filter(|c| stand(c) == Place::Gpu);
+                let mut here: Vec<(usize, usize, &Control)> = on().flat_map(|c| cards[&c.id].spots().enumerate().map(move |(k, i)| (i, k, c))).collect();
+                for c in on().filter(|c| cards[&c.id].spots == 0) {
+                    for k in 0..cards[&c.id].count() {
+                        let i = (0..).find(|i| here.iter().all(|h| h.0 != *i)).unwrap();
+                        here.push((i, k, c));
+                    }
+                }
+                here.sort_by_key(|h| h.0);
+                let n = here.last().map_or(0, |h| h.0 + 1);
+                copies.extend(here.iter().map(|h| h.1));
+                fans.extend(here.iter().map(|(i, _, c)| (*c, place, mount(place, *i, n, water))));
+                continue;
+            }
             let here: Vec<(usize, &Control)> = (0..3).flat_map(|k| seen.iter().copied().filter(move |c| cards[&c.id].count() > k).map(move |c| (k, c))).filter(|(_, c)| stand(c) == place).collect();
             copies.extend(here.iter().map(|x| x.0));
             fans.extend(here.iter().enumerate().map(|(i, (_, c))| (*c, place, mount(place, i, here.len(), water))));
@@ -255,7 +278,7 @@ impl CaseView {
         }
 
         // Обороты под каждым вентилятором, если им есть место.
-        if k > 0.8 {
+        if k > 0.8 && asked.is_none() {
             for ((c, place, r), copy) in fans.iter().zip(&copies) {
                 // На одном разъёме обороты одни на всех, повторять их незачем.
                 if *copy > 0 || c.id.starts_with(FREE) {
@@ -308,6 +331,35 @@ impl CaseView {
                 tip.on_hover_text("Ваттметр в розетке покажет больше: сюда не входят плата, память, диски, монитор и потери блока питания.\nЕсли он у вас есть, сверьте показания на странице «Энергия», и здесь будет расход от розетки.");
             }
         }
+
+        // Человек показывает, где крутится вентилятор: обводим места, куда можно нажать.
+        let who = asked.and_then(|id| cards.get(id))?;
+        let area = |place, n: usize| (0..n).map(|i| mount(place, i, n, water).bounds(&s)).reduce(|a, b| a | b).unwrap();
+        let spots: Vec<(Spot, Rect, String, bool)> = if who.place == Place::Gpu {
+            let n = fans.iter().filter(|f| f.1 == Place::Gpu).count();
+            (0..n).map(|i| (Spot::Card(i), mount(Place::Gpu, i, n, water).bounds(&s), (i + 1).to_string(), who.spots >> i & 1 == 1)).collect()
+        } else {
+            let list = [(Place::Rear, 1, "сзади"), (Place::Top, 3, "сверху"), (Place::Front, 2, "спереди"), (Place::Bottom, 3, "снизу"), (Place::Cpu, 1, "кулер")];
+            list.into_iter().filter(|x| !water || x.0 != Place::Cpu).map(|(pl, n, name)| (Spot::At(pl), area(pl, n), name.to_string(), who.place == pl)).collect()
+        };
+        let mut hit = None;
+        for (spot, r, name, on) in spots {
+            let r = Rect::from_center_size(r.center(), r.size().max(Vec2::splat(30.0))).expand(3.0).intersect(rect);
+            let resp = ui.interact(r, Id::unique(("spot", &name)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &name));
+            let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered() || resp.has_focus(), 0.12);
+            g.rect_filled(r, 7.0, p.signal.gamma_multiply(if on { 0.30 } else { 0.06 } + 0.22 * hover));
+            g.rect_stroke(r, 7.0, Stroke::new(1.5 + hover, p.signal), StrokeKind::Inside);
+            let job = g.layout_no_wrap(name, bold(15.0), if on { p.on_signal } else { CHAMBER_INK });
+            let half = job.size() / 2.0 + vec2(7.0, 2.0);
+            let at = r.center().clamp(rect.min + half, rect.max - half);
+            g.rect_filled(Rect::from_center_size(at, half * 2.0), 4.0, if on { p.signal } else { CHAMBER.gamma_multiply(0.9) });
+            g.galley(at - job.size() / 2.0, job, CHAMBER_INK);
+            if resp.clicked() {
+                hit = Some(spot);
+            }
+        }
+        hit
     }
 
     /// Нажатие, подсказка и фокус. Область не меньше 28 точек, даже если вентилятор виден почти с торца.
@@ -340,7 +392,8 @@ impl CaseView {
         }
         let now = ctl.rpm.unwrap_or(0.0);
         let s = if fan.blind { "обороты плате не видны".to_string() } else if stalled { "не крутится, хотя должен".to_string() } else if now < 1.0 { "стоит".into() } else { format!("{now:.0} об/мин") };
-        resp.on_hover_text(format!("{label}\n{s}, {:.0}%", ctl.value.unwrap_or(0.0)));
+        let pair = if fan.count() > 1 { "\nНа одном проводе с соседом, поэтому крутятся вместе" } else { "" };
+        resp.on_hover_text(format!("{label}\n{s}, {:.0}%{pair}", ctl.value.unwrap_or(0.0)));
         (look, focus)
     }
 }

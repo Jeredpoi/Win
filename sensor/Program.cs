@@ -226,7 +226,7 @@ static class Program
         // Исходное состояние платы потеряно вместе с прошлым помощником: держим безопасную скорость.
         var done = lost && OnBoard(s)
             ? Write(s, () => s.Control.SetSoftware(s.Control.SoftwareValue == SafePercent ? SafePercent - 0.01f : SafePercent))
-            : Write(s, () => { Nuvoton.SoftRestore(s); Nuvoton.FixRestore(s); s.Control.SetDefault(); });
+            : Write(s, () => { Nuvoton.SoftRestore(s); Ite.SoftRestore(s); Nuvoton.FixRestore(s); s.Control.SetDefault(); });
         if (!done)
         {
             // Шина занята: вентилятор остаётся за нами, на следующем круге попробуем ещё раз.
@@ -407,4 +407,33 @@ static class Nuvoton
         }
         catch (Exception e) { Console.Error.WriteLine(e.Message); }
     }
+}
+
+/// Платы на чипах ITE: почти все Gigabyte и часть остальных.
+static class Ite
+{
+    const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+    /// Библиотека возвращает в плату и режим, и скорость, которая была до нас, часто полную.
+    /// Когда дальше скоростью правит сам чип или контроллер Gigabyte, это только лишний рывок:
+    /// подставляем нынешнюю скорость, и плата плавно идёт к своей. Постоянную скорость из BIOS не трогаем.
+    public static void SoftRestore(ISensor s)
+    {
+        try
+        {
+            var chip = Get(s.Hardware, "_superIO");
+            if (chip == null || chip.GetType().Name != "IT87XX") return;
+            if (!(Get(chip, "_hasExtReg") is bool ext) || !ext) return;
+            if (!(Get(chip, "_initialFanPwmControl") is byte[] mode) || s.Index >= mode.Length) return;
+            if (!(Get(chip, "_initialFanPwmControlExt") is byte[] pwm) || s.Index >= pwm.Length) return;
+            var board = Get(chip, "_gigabyteController");
+            var smart = board != null && ((Get(board, "_restoreEnabled") ?? Get(board, "_initialState")) as bool? ?? false);
+            // Старший бит: скорость ведёт сам чип по своему графику.
+            if (!smart && (mode[s.Index] & 0x80) == 0) return;
+            pwm[s.Index] = (byte)Math.Round(Math.Max(30, Math.Min(100, s.Control.SoftwareValue)) * 2.55f);
+        }
+        catch (Exception e) { Console.Error.WriteLine(e.Message); }
+    }
+
+    static object Get(object o, string field) => o.GetType().GetField(field, Hidden)?.GetValue(o);
 }

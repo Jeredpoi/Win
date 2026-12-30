@@ -9,6 +9,8 @@ use crate::sys::energy::EcoMode;
 pub struct State {
     /// Ищем разъём передних вентиляторов.
     finding: bool,
+    /// Человек расставляет вентиляторы: кого ещё показать.
+    placing: Option<Placing>,
     case: case::CaseView,
     lap: lap::LapView,
     selected: Option<String>,
@@ -21,6 +23,16 @@ pub struct State {
     check_total: usize,
     /// Режимы, с которых человек ушёл: пресет, вентилятор, режим.
     kept: Vec<(String, String, Mode)>,
+}
+
+/// Крутим вентиляторы по одному, а человек нажимает на схеме, где это.
+struct Placing {
+    queue: Vec<String>,
+    at: usize,
+    /// Когда раскрутить снова: разгон из тишины заметнее, чем ровный гул.
+    again: std::time::Instant,
+    /// Кнопка была внизу панели, а вопрос наверху: показать его.
+    fresh: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,7 +74,11 @@ impl App {
             self.cooling.lap.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, self.step);
             return charts::history(ui, hist.shrink2(vec2(20.0, 8.0)), &self.live, self.cooling.span.get_or_insert(300), None);
         }
-        self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.step);
+        let asked = self.cooling.placing.as_ref().and_then(|p| p.queue.get(p.at)).cloned();
+        let hit = self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.step, asked.as_deref());
+        if let (Some(id), Some(spot)) = (asked, hit) {
+            self.place_here(&id, spot);
+        }
         let preset = self.cfg.preset(&self.live.preset);
         let target = preset.filter(|p| p.default_mode == Mode::Smart || p.fans.values().any(|m| *m == Mode::Smart)).map(|p| p.smart.target);
         charts::history(ui, hist.shrink2(vec2(20.0, 8.0)), &self.live, self.cooling.span.get_or_insert(300), target);
@@ -143,6 +159,9 @@ impl App {
             return block(ui, |ui| self.trial_result(ui));
         }
         // Список проверенных копится, пока идёт проверка, и остаётся с итогом до «Понятно».
+        if self.live.calibration.is_some() {
+            self.cooling.placing = None;
+        }
         if let Some((_, n)) = self.live.calib_queue {
             self.cooling.check_total = n;
             if !self.cooling.checking {
@@ -163,6 +182,9 @@ impl App {
         if self.live.link != crate::hw::Link::Ok || !self.live.frame.driver {
             return;
         }
+        if self.cooling.placing.is_some() {
+            return block(ui, |ui| self.place_fans(ui));
+        }
         if !self.cfg.cpu_fan_suspects().is_empty() {
             return block(ui, |ui| self.find_cpu_fan(ui));
         }
@@ -175,6 +197,19 @@ impl App {
         }
         if fresh("autostart") && self.pages.autostart(ui.ctx()) == Some(false) {
             return block(ui, |ui| self.offer_autostart(ui));
+        }
+        // Плата не подписала разъёмы, поэтому места угаданы.
+        let vague = self.live.frame.controls.iter().any(|c| c.name.starts_with("Fan #") && self.cfg.fans.get(&c.id).is_some_and(|f| f.seen));
+        if vague && fresh("places") {
+            return block(ui, |ui| {
+                ui.label(RichText::new("Всё ли на своих местах?").font(bold(17.0)));
+                hint(ui, "Плата не подписала разъёмы, и «Тяга» расставила вентиляторы сама. Если на схеме не так, как в корпусе, она раскрутит их по одному, а вы нажмёте, где крутится.");
+                match pair(ui, "Расставить", "Всё верно") {
+                    Some(true) => self.start_placing(),
+                    Some(false) => self.placed(),
+                    None => {}
+                }
+            });
         }
         if fresh("check") && self.to_check().iter().any(|id| self.cfg.fans[id].max_rpm.is_none()) {
             block(ui, |ui| {
@@ -265,6 +300,139 @@ impl App {
         self.live.frame.controls.iter().filter(|c| ok(&c.id)).map(|c| c.id.clone()).collect()
     }
 
+    /// Каналы карты, на которых есть вентиляторы.
+    fn card(&self) -> Vec<String> {
+        self.at_place(Place::Gpu)
+    }
+
+    fn start_placing(&mut self) {
+        let on = |c: &&crate::hw::Control| self.cfg.fans.get(&c.id).is_some_and(|f| f.seen && f.place != Place::Gpu);
+        let mut queue: Vec<String> = self.live.frame.controls.iter().filter(on).map(|c| c.id.clone()).collect();
+        // Один канал крутит всю карту. Когда их два, достаточно показать первый: второму достанется остальное.
+        let card = self.card();
+        if card.iter().map(|id| self.cfg.fans[id].count()).sum::<usize>() > 1 {
+            queue.extend(card.iter().take(card.len().saturating_sub(1)).cloned());
+        }
+        if let Some(id) = queue.first() {
+            self.cooling.selected = Some(id.clone());
+            self.cooling.placing = Some(Placing { queue, at: 0, again: std::time::Instant::now(), fresh: true });
+        }
+    }
+
+    fn place_here(&mut self, id: &str, spot: case::Spot) {
+        match spot {
+            case::Spot::Card(i) => {
+                let card = self.card();
+                return self.cfg.claim(&card, id, i);
+            }
+            case::Spot::At(Place::Cpu) => self.cfg.set_cpu_fan(id),
+            case::Spot::At(p) => self.cfg.put(id, p),
+        }
+        self.next_place();
+    }
+
+    fn next_place(&mut self) {
+        let Some(p) = &mut self.cooling.placing else { return };
+        p.at += 1;
+        p.again = std::time::Instant::now();
+        if let Some(id) = p.queue.get(p.at) {
+            self.cooling.selected = Some(id.clone());
+            return;
+        }
+        self.cooling.placing = None;
+        self.placed();
+        self.say("Готово, вентиляторы расставлены", false);
+    }
+
+    fn placed(&mut self) {
+        if !self.cfg.skipped.iter().any(|x| x == "places") {
+            self.cfg.skipped.push("places".into());
+        }
+    }
+
+    fn place_fans(&mut self, ui: &mut Ui) {
+        use std::time::{Duration, Instant};
+        let Some(p) = &mut self.cooling.placing else { return };
+        let (at, n) = (p.at + 1, p.queue.len());
+        let id = p.queue[p.at].clone();
+        if !self.cfg.fans.contains_key(&id) {
+            return self.next_place();
+        }
+        let on = self.live.spinning.as_deref() == Some(&id);
+        if on {
+            p.again = Instant::now() + Duration::from_secs(5);
+        } else if Instant::now() >= p.again {
+            p.again = Instant::now() + Duration::from_secs(5);
+            self.engine.send(Cmd::Spin(id.clone()));
+        }
+        let fresh = std::mem::take(&mut p.fresh);
+        let title = ui.label(RichText::new(format!("Где он крутится? {at} из {n}")).font(bold(17.0)));
+        if fresh {
+            title.scroll_to_me(Some(Align::Center));
+        }
+        let state = if on { "Сейчас на полном ходу." } else { "Затихает, скоро разгонится снова." };
+        if self.cfg.fans[&id].place == Place::Gpu {
+            hint(ui, format!("Посмотрите на видеокарту: часть её вентиляторов то разгоняется, то стихает. Отметьте их на схеме или здесь, счёт от задней стенки. {state}"));
+            self.card_spots(ui, &id);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if primary(ui, "Готово").clicked() {
+                    self.next_place();
+                } else if ui.button("Прервать").clicked() {
+                    self.cooling.placing = None;
+                }
+            });
+            return;
+        }
+        hint(ui, format!("Загляните в корпус: один вентилятор то разгоняется, то стихает. Нажмите это место на схеме или здесь. {state}"));
+        let mut hit = None;
+        ui.horizontal_wrapped(|ui| {
+            for pl in Place::BOARD {
+                let name = match pl {
+                    Place::Front => "Спереди",
+                    Place::Top => "Сверху",
+                    Place::Rear => "Сзади",
+                    Place::Bottom => "Снизу",
+                    _ => pl.name(),
+                };
+                if ui.button(name).clicked() {
+                    hit = Some(pl);
+                }
+            }
+        });
+        if let Some(pl) = hit {
+            return self.place_here(&id, case::Spot::At(pl));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Не вижу, дальше").clicked() {
+                self.next_place();
+            } else if ui.button("Прервать").clicked() {
+                self.cooling.placing = None;
+            }
+        });
+    }
+
+    /// Какие вентиляторы карты крутит этот канал.
+    fn card_spots(&mut self, ui: &mut Ui, id: &str) {
+        let card = self.card();
+        let n: usize = card.iter().map(|x| self.cfg.fans[x].count()).sum();
+        if card.iter().any(|x| self.cfg.fans[x].spots == 0) {
+            self.cfg.share_card(&card, n);
+        }
+        let mine = self.cfg.fans[id].spots;
+        ui.horizontal(|ui| {
+            for i in 0..n.min(3) {
+                let (on, p) = (mine >> i & 1 == 1, pal(ui));
+                let ink = if on { p.on_signal } else { p.ink };
+                let b = Button::new(RichText::new((i + 1).to_string()).font(bold(16.0)).color(ink)).fill(if on { p.signal } else { p.panel }).min_size(vec2(44.0, 32.0));
+                if ui.add(b).clicked() {
+                    self.cfg.claim(&card, id, i);
+                }
+            }
+        });
+    }
+
     /// Сколько вентиляторов стоит на самом деле. Схема меняется сразу.
     fn layout(&mut self, ui: &mut Ui) {
         let (front, card) = (self.at_place(Place::Front), self.at_place(Place::Gpu));
@@ -281,7 +449,7 @@ impl App {
             caption(ui, "На видеокарте");
             let mut n = sum(self, &card);
             if segmented(ui, "layout-card", &mut n, &[(1, "1"), (2, "2"), (3, "3")], 15.0) {
-                self.cfg.share_fans(&card, n);
+                self.cfg.share_card(&card, n);
             }
         }
     }
@@ -297,9 +465,10 @@ impl App {
         for c in list {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Это они").clicked() {
+                    self.cfg.put(&c.id, Place::Front);
                     let f = self.cfg.fans.get_mut(&c.id).unwrap();
                     f.blind = !f.seen;
-                    (f.seen, f.place, f.count) = (true, Place::Front, n.max(1));
+                    (f.seen, f.count) = (true, n.max(1));
                     self.cooling.finding = false;
                     self.cooling.selected = Some(c.id.clone());
                 }
@@ -449,9 +618,13 @@ impl App {
                 }
             });
         }
-        fold(ui, "layout", "Схема ПК", "", |ui| {
+        fold(ui, "layout", "Где какой вентилятор", "", |ui| {
             hint(ui, "«Тяга» прикинула сама. Если у вас не так, поправьте.");
             self.layout(ui);
+            let free = self.live.calibration.is_none() && self.live.trial.is_none() && self.cooling.placing.is_none();
+            if ui.add_enabled(free, Button::new("Показать, где какой")).on_hover_text("«Тяга» раскрутит вентиляторы по одному, а вы нажмёте на схеме, где крутится").clicked() {
+                self.start_placing();
+            }
             if self.cfg.hidden_front() == 0 {
                 return;
             }
@@ -714,24 +887,41 @@ impl App {
     fn fan_setup(&mut self, ui: &mut Ui, ctl: &crate::hw::Control, pi: usize) {
         let id = &ctl.id;
         let bios = *self.cfg.presets[pi].mode(id) == Mode::Bios;
-        let fan = self.cfg.fans.get_mut(id).unwrap();
-        caption(ui, "Где стоит");
-        ComboBox::from_id_salt("place").width(ui.available_width()).selected_text(fan.place.name()).show_ui(ui, |ui| {
-            for pl in Place::ALL {
-                ui.selectable_value(&mut fan.place, pl, pl.name());
-            }
-        });
-        if fan.place == Place::Pump {
-            hint(ui, format!("Помпа не опускается ниже {:.0}%, иначе процессор перегреется.", fan.low()));
-            return self.spin_button(ui, id);
-        }
-        if fan.seen {
-            caption(ui, if fan.place == Place::Gpu { "Сколько вентиляторов на этом канале" } else { "Сколько вентиляторов на этом разъёме" });
-            let mut n = fan.count();
-            if segmented(ui, "fan-count", &mut n, &[(1, "1"), (2, "2"), (3, "3")], 15.0) {
-                fan.count = n as u8;
+        if ctl.is_gpu() {
+            let card = self.card();
+            if card.len() > 1 && card.contains(id) {
+                caption(ui, "Какие вентиляторы карты он крутит");
+                self.card_spots(ui, id);
+                hint(ui, "Считая от задней стенки, где разъёмы для монитора. Отмеченные вместе крутятся вместе.");
             }
             self.spin_button(ui, id);
+        } else {
+            caption(ui, "Где стоит");
+            let was = self.cfg.fans[id].place;
+            let mut place = was;
+            ComboBox::from_id_salt("place").width(ui.available_width()).selected_text(place.name()).show_ui(ui, |ui| {
+                for pl in Place::BOARD {
+                    ui.selectable_value(&mut place, pl, pl.name());
+                }
+            });
+            if place == Place::Cpu && was != place {
+                self.cfg.set_cpu_fan(id);
+            } else if was != place {
+                self.cfg.put(id, place);
+            }
+            let fan = self.cfg.fans.get_mut(id).unwrap();
+            if fan.place == Place::Pump {
+                hint(ui, format!("Помпа не опускается ниже {:.0}%, иначе процессор перегреется.", fan.low()));
+                return self.spin_button(ui, id);
+            }
+            if fan.seen {
+                caption(ui, "Сколько вентиляторов на этом разъёме");
+                let mut n = fan.count();
+                if segmented(ui, "fan-count", &mut n, &[(1, "1"), (2, "2"), (3, "3")], 15.0) {
+                    fan.count = n as u8;
+                }
+                self.spin_button(ui, id);
+            }
         }
         let fan = self.cfg.fans.get_mut(id).unwrap();
         ui.add_space(4.0);

@@ -113,7 +113,8 @@ pub enum Place {
 }
 
 impl Place {
-    pub const ALL: [Place; 7] = [Place::Cpu, Place::Pump, Place::Gpu, Place::Front, Place::Top, Place::Rear, Place::Bottom];
+    /// Куда может вести разъём платы. Вентиляторы видеокарты подключены к ней самой.
+    pub const BOARD: [Place; 6] = [Place::Cpu, Place::Pump, Place::Front, Place::Top, Place::Rear, Place::Bottom];
     pub fn name(self) -> &'static str {
         match self {
             Place::Cpu => "Кулер процессора",
@@ -123,6 +124,18 @@ impl Place {
             Place::Top => "Корпус, сверху",
             Place::Rear => "Корпус, сзади",
             Place::Bottom => "Корпус, снизу",
+        }
+    }
+    /// Как назвать вентилятор, который здесь стоит.
+    fn title(self) -> &'static str {
+        match self {
+            Place::Cpu => "Кулер процессора",
+            Place::Pump => "Помпа",
+            Place::Gpu => "Видеокарта",
+            Place::Front => "Передний",
+            Place::Top => "Верхний",
+            Place::Rear => "Задний",
+            Place::Bottom => "Нижний",
         }
     }
 }
@@ -154,11 +167,22 @@ pub struct Fan {
     /// Сколько вентиляторов на одном разъёме или канале карты. Ноль значит один.
     #[serde(default)]
     pub count: u8,
+    /// Какие именно вентиляторы карты на этом канале: бит 0 у задней стенки, дальше к передней. Ноль: ещё не знаем.
+    #[serde(default)]
+    pub spots: u8,
 }
 
 impl Fan {
     pub fn count(&self) -> usize {
+        if self.place == Place::Gpu && self.spots != 0 {
+            return self.spots.count_ones() as usize;
+        }
         self.count.clamp(1, 3) as usize
+    }
+    /// Номера вентиляторов карты на этом канале, считая от задней стенки с нуля.
+    pub fn spots(&self) -> impl Iterator<Item = usize> + use<> {
+        let bits = self.spots;
+        (0..3).filter(move |i| bits >> i & 1 == 1)
     }
     /// Ниже этого вентилятор не опускаем, пока он должен крутиться.
     pub fn low(&self) -> f32 {
@@ -348,13 +372,74 @@ impl Config {
     }
 
     pub fn set_cpu_fan(&mut self, id: &str) {
-        let name = self.free_label("Кулер процессора", Some(id));
+        self.no_cpu_fan = false;
+        self.put(id, Place::Cpu);
         if let Some(f) = self.fans.get_mut(id) {
-            if f.label.starts_with("Корпусный") {
-                f.label = name;
+            (f.can_stop, f.count) = (false, 0);
+        }
+    }
+
+    /// Ставит вентилятор на место. Имя, которое придумала «Тяга», меняется следом, своё остаётся.
+    pub fn put(&mut self, id: &str, place: Place) {
+        let Some(f) = self.fans.get_mut(id) else { return };
+        // Человек снял вентилятор с кулера: второй раз сами туда не ставим.
+        self.no_cpu_fan |= f.place == Place::Cpu && place != Place::Cpu;
+        f.place = place;
+        if ours(&f.label) && !f.label.starts_with(place.title()) {
+            let name = self.free_label(place.title(), Some(id));
+            self.fans.get_mut(id).unwrap().label = name;
+        }
+    }
+
+    /// Исправляет то, чего не бывает: канал карты не крутит кулер, а разъём платы не крутит карту.
+    /// И находит кулер процессора там, где его место на плате известно заранее.
+    pub fn settle(&mut self, controls: &[Control]) {
+        // Сначала те, кто крутится: лучшие места достаются им, а не пустым разъёмам.
+        let (live, idle): (Vec<_>, Vec<_>) = controls.iter().partition(|c| c.rpm.unwrap_or(0.0) > 50.0);
+        live.into_iter().chain(idle).for_each(|c| self.meet(c));
+        let wrong: Vec<&Control> = controls.iter().filter(|c| self.fans.get(&c.id).is_some_and(|f| c.is_gpu() != (f.place == Place::Gpu))).collect();
+        if !wrong.is_empty() {
+            // Сколько вентиляторов человек насчитал на карте, помним, а кто где стоял, решаем заново.
+            let total: usize = self.fans.values().filter(|f| f.seen && f.place == Place::Gpu).map(Fan::count).sum();
+            for c in wrong.iter().filter(|c| c.is_gpu()) {
+                self.put(&c.id, Place::Gpu);
             }
-            f.place = Place::Cpu;
-            f.can_stop = false;
+            self.no_cpu_fan = false;
+            let card: Vec<String> = controls.iter().filter(|c| c.is_gpu() && self.fans.contains_key(&c.id)).map(|c| c.id.clone()).collect();
+            for c in wrong.iter().filter(|c| !c.is_gpu()) {
+                let place = if self.main_header(&c.id) { Place::Cpu } else { self.guess_case() };
+                self.put(&c.id, place);
+                let f = self.fans.get_mut(&c.id).unwrap();
+                (f.count, f.spots, f.can_stop) = (0, 0, false);
+            }
+            self.share_card(&card, total.max(card.len()));
+        }
+        if let Some(id) = self.cpu_fan_suspects().into_iter().find(|id| self.main_header(id)) {
+            self.set_cpu_fan(&id);
+        }
+        // Раньше помнили только, сколько вентиляторов на канале, но не какие.
+        let card: Vec<String> = controls.iter().filter(|c| c.is_gpu() && self.fans.contains_key(&c.id)).map(|c| c.id.clone()).collect();
+        if card.iter().any(|id| self.fans[id].count > 0 && self.fans[id].spots == 0) {
+            let n = card.iter().map(|id| self.fans[id].count()).sum();
+            self.share_card(&card, n);
+        }
+    }
+
+    /// Первый разъём основного чипа ITE на всех известных платах подписан CPU_FAN. У второго чипа там корпусные.
+    fn main_header(&self, id: &str) -> bool {
+        let second = ["it8790e", "it8792e", "it87952e"].iter().any(|c| id.contains(c));
+        id.starts_with("/lpc/it8") && !second && id.ends_with("/0/control/0")
+    }
+
+    /// Вероятное место корпусного. Пустые разъёмы не в счёт. Если человек сказал, что передних плата не видит, остаётся верх. Сначала задний, он есть почти у всех, потом передние.
+    fn guess_case(&self) -> Place {
+        let n = |p| self.fans.values().filter(|f| f.place == p && f.seen).count();
+        if n(Place::Rear) == 0 {
+            Place::Rear
+        } else if n(Place::Front) < 3 && self.front.unwrap_or(0) == 0 {
+            Place::Front
+        } else {
+            Place::Top
         }
     }
 
@@ -367,22 +452,72 @@ impl Config {
         self.front.map_or(if seen(|p| matches!(p, Place::Cpu | Place::Rear)) { 2 } else { 0 }, |n| n.min(3) as usize)
     }
 
-    /// Два канала карты на одних процентах идут с разной скоростью: на одном крайние вентиляторы, на другом средний.
+    /// Два канала карты на одних процентах идут с разной скоростью: на одном пара вентиляторов, на другом третий.
     /// У карт с двумя вентиляторами они одинаковые, и скорость почти совпадает.
     pub fn guess_card(&mut self, controls: &[Control]) -> bool {
-        let card: Vec<&Control> = controls.iter().filter(|c| self.fans.get(&c.id).is_some_and(|f| f.seen && f.place == Place::Gpu && f.count == 0)).collect();
+        let card: Vec<&Control> = controls.iter().filter(|c| self.fans.get(&c.id).is_some_and(|f| f.seen && f.place == Place::Gpu && f.count == 0 && f.spots == 0)).collect();
         let [a, b] = card[..] else { return false };
         let pace = |c: &Control| Some(c.rpm.filter(|r| *r > 300.0)? / c.value.filter(|v| *v > 10.0)?);
         let (Some(x), Some(y)) = (pace(a), pace(b)) else { return false };
         x.max(y) / x.min(y) > 1.15
     }
 
-    /// Вентиляторов `n`, а разъёмов бывает меньше: раздаём поровну. У карты лишний достаётся первому каналу, на нём обычно крайние.
+    /// Вентиляторов `n`, а разъёмов бывает меньше: раздаём поровну.
     pub fn share_fans(&mut self, ids: &[String], n: usize) {
         for (i, id) in ids.iter().enumerate() {
             if let Some(f) = self.fans.get_mut(id) {
                 f.count = (n / ids.len() + (i < n % ids.len()) as usize).max(1) as u8;
             }
+        }
+    }
+
+    /// На карте `n` вентиляторов. По рассказам владельцев, первый канал чаще крутит ближние к задней стенке, второй дальний.
+    pub fn share_card(&mut self, ids: &[String], n: usize) {
+        if ids.is_empty() {
+            return;
+        }
+        self.share_fans(ids, n);
+        let mut at = 0;
+        for id in ids {
+            let Some(f) = self.fans.get_mut(id) else { continue };
+            let k = f.count as usize;
+            f.spots = (((1u16 << k) - 1) << at) as u8 & 0b111;
+            at += k;
+        }
+        self.name_card(ids);
+    }
+
+    /// Вентилятор карты `spot` крутит канал `id`. Каждый вентилятор сидит ровно на одном канале, пустых каналов не бывает.
+    pub fn claim(&mut self, ids: &[String], id: &str, spot: usize) {
+        let bit = 1u8 << spot;
+        let all = ids.iter().fold(0, |a, x| a | self.fans.get(x).map_or(0, |f| f.spots));
+        let Some(mine) = self.fans.get(id).map(|f| f.spots) else { return };
+        let other = if mine & bit == 0 {
+            ids.iter().find(|x| self.fans[*x].spots & bit != 0)
+        } else {
+            ids.iter().find(|x| x.as_str() != id)
+        };
+        let Some(other) = other.cloned() else { return };
+        let theirs = self.fans[&other].spots;
+        let (a, b) = if mine & bit == 0 {
+            // Забрали последний: каналы меняются местами.
+            if theirs == bit { (bit, if ids.len() == 2 { all & !bit } else { mine }) } else { (mine | bit, theirs & !bit) }
+        } else if mine == bit {
+            return;
+        } else {
+            (mine & !bit, theirs | bit)
+        };
+        self.fans.get_mut(id).unwrap().spots = a;
+        self.fans.get_mut(&other).unwrap().spots = b;
+        self.name_card(ids);
+    }
+
+    /// В имени канала стоят номера его вентиляторов: «Видеокарта 1 и 2», «Видеокарта 3».
+    fn name_card(&mut self, ids: &[String]) {
+        for id in ids {
+            let Some(f) = self.fans.get_mut(id).filter(|f| ours(&f.label)) else { continue };
+            let n: Vec<String> = f.spots().map(|i| (i + 1).to_string()).collect();
+            f.label = if ids.len() < 2 { "Видеокарта".into() } else { format!("Видеокарта {}", n.join(" и ")) };
         }
     }
 
@@ -463,6 +598,12 @@ impl Config {
         self.eco_custom = self.eco_custom.repaired();
         self.tariff = if self.tariff.is_finite() { self.tariff.clamp(0.0, 1000.0) } else { 6.0 };
         self.outlet.retain(|p| p.wall.is_finite() && p.chips.is_finite() && p.chips >= 0.0 && p.wall >= p.chips);
+        for f in self.fans.values_mut() {
+            f.spots &= 0b111;
+            if ours(&f.label) && f.label.starts_with("Корпусный") {
+                f.label = f.place.title().into();
+            }
+        }
         // Одинаковые имена не различить в списке: нумеруем.
         let mut ids: Vec<String> = self.fans.keys().cloned().collect();
         ids.sort();
@@ -494,10 +635,17 @@ impl Config {
 
     /// Заводит карточку для нового вентилятора: понятное имя и вероятное место в корпусе.
     pub fn meet(&mut self, c: &Control) {
-        if let Some(f) = self.fans.get_mut(&c.id) {
-            if c.rpm.unwrap_or(0.0) > 50.0 {
-                (f.seen, f.blind) = (true, false);
+        if let Some(f) = self.fans.get(&c.id) {
+            if c.rpm.unwrap_or(0.0) <= 50.0 {
+                return;
             }
+            // Разъём казался пустым, и место ему дали наугад. Теперь видно, кто уже стоит в корпусе.
+            let blank = !f.seen && f.max_rpm.is_none() && ours(&f.label) && !matches!(f.place, Place::Cpu | Place::Pump | Place::Gpu);
+            if blank {
+                self.put(&c.id, self.guess_case());
+            }
+            let f = self.fans.get_mut(&c.id).unwrap();
+            (f.seen, f.blind) = (true, false);
             return;
         }
         let low = c.name.to_lowercase();
@@ -505,27 +653,12 @@ impl Config {
             Place::Gpu
         } else if low.contains("pump") {
             Place::Pump
-        } else if low.contains("cpu") {
+        } else if low.contains("cpu") || self.main_header(&c.id) {
             Place::Cpu
         } else {
-            let n = |p| self.fans.values().filter(|f| f.place == p).count();
-            if n(Place::Rear) == 0 {
-                Place::Rear
-            } else if n(Place::Front) < 3 {
-                Place::Front
-            } else {
-                Place::Top
-            }
+            self.guess_case()
         };
-        let num: String = c.name.chars().filter(|c| c.is_ascii_digit()).collect();
-        let base = match place {
-            Place::Gpu => "Видеокарта",
-            Place::Pump => "Помпа",
-            Place::Cpu => "Кулер процессора",
-            _ => "Корпусный",
-        };
-        let label = if num.is_empty() { base.to_string() } else { format!("{base} {num}") };
-        let label = self.free_label(&label, None);
+        let label = self.free_label(place.title(), None);
         self.fans.insert(
             c.id.clone(),
             Fan {
@@ -539,9 +672,16 @@ impl Config {
                 trim: 0.0,
                 blind: false,
                 count: 0,
+                spots: 0,
             },
         );
     }
+}
+
+/// Имя придумала «Тяга», а не человек: известное слово и, может быть, номера.
+fn ours(label: &str) -> bool {
+    let known = Place::BOARD.iter().chain([&Place::Gpu]).map(|p| p.title()).chain(["Корпусный"]);
+    known.filter_map(|t| label.strip_prefix(t)).any(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == 'и'))
 }
 
 #[cfg(test)]
@@ -582,6 +722,70 @@ mod tests {
         };
         assert_eq!((split(2, 3), split(2, 2), split(2, 1)), ([2, 1], [1, 1], [1, 1]));
         assert_eq!(split(1, 3)[0], 3);
+
+        c.share_card(&ids, 3);
+        let look = |c: &Config| ids.each_ref().map(|i| (c.fans[i].spots, c.fans[i].label.clone()));
+        let want = |a, x: &str, b, y: &str| [(a, x.to_string()), (b, y.to_string())];
+        assert_eq!(look(&c), want(0b011, "Видеокарта 1 и 2", 0b100, "Видеокарта 3"));
+        c.claim(&ids, "g2", 0);
+        assert_eq!(look(&c), want(0b010, "Видеокарта 2", 0b101, "Видеокарта 1 и 3"));
+        // Единственный вентилятор канала так просто не снять, а забрать можно: тогда каналы меняются.
+        c.claim(&ids, "g1", 1);
+        assert_eq!(c.fans["g1"].spots, 0b010);
+        c.claim(&ids, "g2", 1);
+        assert_eq!(look(&c), want(0b101, "Видеокарта 1 и 3", 0b010, "Видеокарта 2"));
+        c.claim(&ids, "g1", 0);
+        assert_eq!((c.fans["g1"].spots, c.fans["g2"].spots), (0b100, 0b011));
+    }
+
+    /// Плата Gigabyte без подписей: канал карты записан кулером, а задний вентилятор видеокартой.
+    #[test]
+    fn impossible_places_are_put_right() {
+        let c = |id: &str, ty: &str, rpm| Control { id: id.into(), name: "Fan #1".into(), hw_type: ty.into(), rpm: Some(rpm), ..Default::default() };
+        let (cpu, none, rear) = ("/lpc/it8689e/0/control/0", "/lpc/it8689e/0/control/1", "/lpc/it8689e/0/control/2");
+        let (g1, g2) = ("/gpu-nvidia/0/control/1", "/gpu-nvidia/0/control/2");
+        let all = [c(cpu, "SuperIO", 1200.0), c(none, "SuperIO", 0.0), c(rear, "SuperIO", 800.0), c(g1, "GpuNvidia", 0.0), c(g2, "GpuNvidia", 0.0)];
+        let mut cfg = Config::default();
+        cfg.settle(&all);
+        // С чистого листа всё встаёт само.
+        assert_eq!([cpu, rear, g1, g2].map(|i| cfg.fans[i].place), [Place::Cpu, Place::Rear, Place::Gpu, Place::Gpu]);
+        let mut set = |id: &str, label: &str, place, count| {
+            let f = cfg.fans.get_mut(id).unwrap();
+            (f.label, f.place, f.count) = (label.into(), place, count);
+        };
+        set(cpu, "Корпусный 1", Place::Front, 2);
+        set(none, "Корпусный 2", Place::Front, 0);
+        set(rear, "Корпусный 3", Place::Gpu, 2);
+        set(g1, "Видеокарта 1", Place::Cpu, 0);
+        set(g2, "Видеокарта 2", Place::Gpu, 1);
+        cfg.front = Some(2);
+        let mut cfg = cfg.repaired();
+        cfg.settle(&all);
+        let look = |id: &str| (cfg.fans[id].place, cfg.fans[id].label.as_str(), cfg.fans[id].count());
+        assert_eq!(look(cpu), (Place::Cpu, "Кулер процессора", 1));
+        assert_eq!(look(rear), (Place::Rear, "Задний", 1));
+        assert_eq!((look(g1), look(g2)), ((Place::Gpu, "Видеокарта 1 и 2", 2), (Place::Gpu, "Видеокарта 3", 1)));
+        assert_eq!(cfg.hidden_front(), 2);
+        // Второй раз чинить нечего, а выбор человека не отменяем.
+        let was = cfg.fans.clone();
+        cfg.settle(&all);
+        assert_eq!(cfg.fans, was);
+        cfg.put(cpu, Place::Top);
+        cfg.settle(&all);
+        assert_eq!((cfg.fans[cpu].place, cfg.fans[cpu].label.as_str()), (Place::Top, "Верхний"));
+        cfg.fans.get_mut(rear).unwrap().label = "Noctua".into();
+        cfg.put(rear, Place::Bottom);
+        assert_eq!(cfg.fans[rear].label, "Noctua");
+    }
+
+    /// На втором чипе ITE первый разъём корпусный.
+    #[test]
+    fn second_chip_has_no_cpu_header() {
+        let mut cfg = Config::default();
+        let x = Control { id: "/lpc/it8792e/0/control/0".into(), name: "Fan #1".into(), hw_type: "SuperIO".into(), rpm: Some(900.0), ..Default::default() };
+        cfg.meet(&x);
+        cfg.settle(&[x]);
+        assert!(cfg.fans.values().all(|f| f.place == Place::Rear) && cfg.cpu_fan_suspects().len() == 1);
     }
 
     #[test]
@@ -662,7 +866,7 @@ mod tests {
         let mut c = Config::default();
         c.presets[0].smart = Smart { target: 900.0, min: -5.0, max: 700.0, response: 9.0, air: 7.0 };
         c.presets[0].fans.insert("a".into(), Mode::Fixed(-40.0));
-        let f = Fan { label: "12".into(), place: Place::Rear, min: 400.0, max_rpm: None, can_stop: false, seen: true, avoid: Some((60.0, 20.0)), trim: 0.0, blind: false, count: 1 };
+        let f = Fan { label: "12".into(), place: Place::Rear, min: 400.0, max_rpm: None, can_stop: false, seen: true, avoid: Some((60.0, 20.0)), trim: 0.0, blind: false, count: 1, spots: 0 };
         c.fans = [("a".to_string(), f.clone()), ("b".to_string(), f)].into();
         let c = c.repaired();
         assert_eq!(c.presets[0].smart, Smart { target: 90.0, min: 0.0, max: 100.0, response: 1.0, air: 1.0 });

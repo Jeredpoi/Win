@@ -641,7 +641,7 @@ mod tests {
     use crate::hw::demo::Demo;
 
     fn fan(place: Place) -> Fan {
-        Fan { label: "x".into(), place, min: 20.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: false, count: 1 }
+        Fan { label: "x".into(), place, min: 20.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: false, count: 1, spots: 0 }
     }
     fn at(t: f32) -> Inputs {
         Inputs { cpu: Some(t), cpu_load: 50.0, ..Default::default() }
