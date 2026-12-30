@@ -64,6 +64,11 @@ pub struct Release {
     sha256: String,
 }
 
+/// Архив из нашего репозитория. Имена на GitHub не различают регистр, и в ответе он бывает любым.
+fn ours(url: &str) -> bool {
+    url.get(..FILES.len()).is_some_and(|start| start.eq_ignore_ascii_case(FILES))
+}
+
 /// Ответ GitHub о последнем релизе. `None`, если он не новее нашей версии.
 fn newer(json: &[u8], mine: &str) -> Res<Option<Release>> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|_| "GitHub ответил непонятно")?;
@@ -72,7 +77,7 @@ fn newer(json: &[u8], mine: &str) -> Res<Option<Release>> {
         return Ok(None);
     }
     let file = v["assets"].as_array().into_iter().flatten().find(|a| a["name"] == ZIP).ok_or("в релизе нет архива программы")?;
-    let url = file["browser_download_url"].as_str().filter(|u| u.starts_with(FILES)).ok_or("архив лежит не там, где должен")?;
+    let url = file["browser_download_url"].as_str().filter(|u| ours(u)).ok_or("архив лежит не там, где должен")?;
     let sum = file["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).filter(|d| d.len() == 64).ok_or("у архива нет контрольной суммы")?;
     let version = tag.map(|n| n.to_string()).join(".");
     Ok(Some(Release { version, url: url.into(), sha256: sum.to_lowercase() }))
@@ -320,6 +325,10 @@ mod tests {
         let url = format!("{FILES}v0.10.0/{ZIP}");
         let r = newer(&answer("v0.10.0", &url, &sum), "0.9.3").unwrap().unwrap();
         assert_eq!((r.version.as_str(), r.sha256.as_str()), ("0.10.0", "ab".repeat(32).as_str()));
+        // Так адрес выглядит в настоящем ответе GitHub.
+        let real = format!("https://github.com/Jeredpoi/Win/releases/download/v0.10.0/{ZIP}");
+        assert_eq!(newer(&answer("v0.10.0", &real, &sum), "0.9.3").unwrap().unwrap().url, real);
+        assert!(newer(&answer("v0.10.0", &real.replace("/Win/", "/Win2/"), &sum), "0.9.3").is_err());
         assert_eq!(newer(&answer("v0.9.3", &url, &sum), "0.9.3"), Ok(None));
         assert_eq!(newer(&answer("v0.9.2", &url, &sum), "0.9.3"), Ok(None));
         assert!(newer(&answer("v1.0.0", "https://example.com/a.zip", &sum), "0.9.3").is_err());
