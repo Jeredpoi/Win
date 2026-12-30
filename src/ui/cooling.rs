@@ -139,6 +139,16 @@ impl App {
     // ---- Что сделать сейчас. Не больше одного дела за раз.
 
     pub(super) fn todo(&mut self, ui: &mut Ui) {
+        if let Some((done, left)) = self.live.seek {
+            return block(ui, |ui| {
+                ui.label(RichText::new("Ищу кулер процессора").font(bold(17.0)));
+                check_meter(ui, done);
+                hint(ui, format!("Грею процессор и замедляю разъёмы по одному: от какого потеплеет, тот и крутит кулер. Осталось {} мин. Вентиляторы шумят, это нормально. Игры пока не запускайте.", (left / 60.0).ceil()));
+                if ui.button("Остановить поиск").clicked() {
+                    self.engine.send(Cmd::CancelSeek);
+                }
+            });
+        }
         if self.live.trial.is_some() {
             return block(ui, |ui| self.trial_progress(ui));
         }
@@ -176,7 +186,18 @@ impl App {
         if fresh("autostart") && self.pages.autostart(ui.ctx()) == Some(false) {
             return block(ui, |ui| self.offer_autostart(ui));
         }
-        // Плата не подписала разъёмы, поэтому места угаданы. Или кулер вообще не нашёлся.
+        if self.lost_cooler() && fresh("cooler") {
+            return block(ui, |ui| {
+                ui.label(RichText::new("Не знаю, кто крутит кулер процессора").font(bold(17.0)));
+                hint(ui, "Найду сам, по температуре. Нагрею процессор и по очереди замедлю разъёмы, это 5–10 минут. Смотреть в корпус не нужно. Станет слишком горячо, прекращу.");
+                match pair(ui, "Найти", "Не сейчас") {
+                    Some(true) => self.engine.send(Cmd::Seek),
+                    Some(false) => self.cfg.skipped.push("cooler".into()),
+                    None => {}
+                }
+            });
+        }
+        // Плата не подписала разъёмы, поэтому места угаданы.
         let vague = self.live.frame.controls.iter().any(|c| c.name.starts_with("Fan #") && self.cfg.fans.get(&c.id).is_some_and(|f| f.seen));
         if vague && fresh("seats") {
             return self.offer_placing(ui);
@@ -192,6 +213,16 @@ impl App {
                 }
             });
         }
+    }
+
+    /// Идёт проверка, замер или поиск: вентиляторы заняты.
+    pub(super) fn testing(&self) -> bool {
+        self.live.calibration.is_some() || self.live.trial.is_some() || self.live.seek.is_some()
+    }
+
+    /// Кулер в корпусе есть, а чей он, неизвестно.
+    pub(super) fn lost_cooler(&self) -> bool {
+        !self.cfg.cooler_apart && self.cfg.seats.iter().any(|s| s.place == Place::Cpu && s.by.is_none())
     }
 
     /// Кого проверит движок: всех, кроме помпы, ей останавливаться нельзя.
@@ -341,7 +372,7 @@ impl App {
             }
         });
         ui.add_space(4.0);
-        if ui.add_enabled(self.live.calibration.is_none() && self.live.trial.is_none(), Button::new("Схема не похожа на ваш ПК?")).clicked() {
+        if ui.add_enabled(!self.testing(), Button::new("Схема не похожа на ваш ПК?")).clicked() {
             self.start_placing();
         }
         ui.add_space(12.0);
@@ -428,7 +459,7 @@ impl App {
 
     /// Проверка скоростей, замер пользы, пыль.
     fn care(&mut self, ui: &mut Ui) {
-        let busy = self.live.calibration.is_some() || self.live.trial.is_some();
+        let busy = self.testing();
         let ids = self.to_check();
         if !ids.is_empty() {
             let left = ids.iter().filter(|id| self.cfg.fans[*id].max_rpm.is_none()).count();

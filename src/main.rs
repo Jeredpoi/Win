@@ -11,6 +11,7 @@ mod game;
 mod health;
 mod laptop;
 mod hw;
+mod seek;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sys;
 #[cfg(windows)]
