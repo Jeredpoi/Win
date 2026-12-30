@@ -1,5 +1,6 @@
 //! Одна камера на весь корпус: детали заданы в миллиметрах и рисуются в общую сетку.
 use eframe::egui::*;
+use std::collections::HashMap;
 use std::ops::{Add, Mul, Sub};
 
 /// x от задней стенки к передней, y вниз от крыши, z от платы к стеклу.
@@ -42,14 +43,17 @@ impl V {
     pub fn unit(self) -> V {
         self * (1.0 / self.len().max(1e-6))
     }
+    pub fn cross(self, o: V) -> V {
+        v(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
+    }
 }
 
 /// Стекло: здесь миллиметр чертежа равен миллиметру экрана.
 pub const GLASS: f32 = 190.0;
 /// Глаз чуть ниже видеокарты и между кулером и передней стенкой: видны лопасти у всех вентиляторов.
-pub const EYE: V = v(322.0, 372.0, 610.0);
+pub const EYE: V = v(322.0, 372.0, 670.0);
 /// Свет падает сверху спереди.
-const LIGHT: V = v(0.36, -0.70, 0.62);
+pub const LIGHT: V = v(0.36, -0.70, 0.62);
 
 #[derive(Clone, Copy)]
 pub struct Bx {
@@ -81,6 +85,16 @@ impl Bx {
     }
 }
 
+/// Плавный переход между двумя порогами.
+pub fn step(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Готовые слои неподвижных деталей. Пока размер окна и цвет те же, пересчитывать их незачем.
+#[derive(Default)]
+pub struct Layers(HashMap<&'static str, (Vec<u32>, Mesh)>);
+
 /// Ярче или темнее с тем же оттенком.
 pub fn lit(c: Color32, f: f32) -> Color32 {
     let m = |x: u8| (x as f32 * f).min(255.0) as u8;
@@ -101,6 +115,25 @@ impl Draft {
     /// `org` на экране соответствует верхнему заднему углу камеры на стекле.
     pub fn new(org: Pos2, k: f32) -> Self {
         Self { m: Mesh::default(), org, k }
+    }
+
+    /// Место под прошлый кадр сразу: иначе сетка каждый раз растёт с нуля и копируется.
+    pub fn room_for(&mut self, (v, i): (usize, usize)) {
+        self.m.reserve_vertices(v);
+        self.m.indices.reserve(i);
+    }
+
+    /// Рисует слой или берёт готовый. `key` перечисляет всё, от чего он зависит.
+    pub fn keep(&mut self, all: &mut Layers, name: &'static str, key: &[u32], make: impl FnOnce(&mut Draft)) {
+        let mut full = vec![self.org.x.to_bits(), self.org.y.to_bits(), self.k.to_bits()];
+        full.extend(key);
+        let slot = all.0.entry(name).or_default();
+        if slot.0 != full || slot.1.is_empty() {
+            let mut d = Draft::new(self.org, self.k);
+            make(&mut d);
+            *slot = (full, d.m);
+        }
+        self.m.append_ref(&slot.1);
     }
 
     pub fn at(&self, p: V) -> Pos2 {
@@ -136,6 +169,74 @@ impl Draft {
     pub fn face(&mut self, pts: &[V], c: Color32) {
         let pts: Vec<Pos2> = pts.iter().map(|p| self.at(*p)).collect();
         self.poly(&pts, |_| c);
+    }
+
+    /// Плоскость `o + a·p + b·q`, где цвет задан в каждой точке: блики, тени у стыков и мягкий свет. Края закрывают линии.
+    pub fn sheet(&mut self, o: V, a: V, b: V, (n, m): (u32, u32), color: impl Fn(f32, f32) -> Color32) {
+        let base = self.m.vertices.len() as u32;
+        for j in 0..=m {
+            for i in 0..=n {
+                let (p, q) = (i as f32 / n as f32, j as f32 / m as f32);
+                self.m.colored_vertex(self.at(o + a * p + b * q), color(p, q));
+                if i > 0 && j > 0 {
+                    let c = base + j * (n + 1) + i;
+                    self.m.add_triangle(c, c - 1, c - n - 1);
+                    self.m.add_triangle(c - 1, c - n - 1, c - n - 2);
+                }
+            }
+        }
+    }
+
+    /// Тень прямоугольника на плоскости: размыта на `blur` в обе стороны от края.
+    pub fn shadow(&mut self, o: V, a: V, b: V, blur: f32, dark: f32) {
+        let (la, lb) = (a.len(), b.len());
+        let (ua, ub) = (a.unit(), b.unit());
+        let cut = |l: f32| [-1.0, -0.5, 0.0, 0.5, 1.0].map(|k| k * blur.min(l / 2.0)).into_iter().chain([1.0, 0.5, 0.0, -0.5, -1.0].map(|k| l - k * blur.min(l / 2.0))).collect::<Vec<f32>>();
+        let (xs, ys) = (cut(la), cut(lb));
+        let fade = |x: f32, l: f32| step(-blur, blur, x.min(l - x));
+        let base = self.m.vertices.len() as u32;
+        for (j, y) in ys.iter().enumerate() {
+            for (i, x) in xs.iter().enumerate() {
+                let c = Color32::from_black_alpha((dark * fade(*x, la) * fade(*y, lb) * 255.0) as u8);
+                self.m.colored_vertex(self.at(o + ua * *x + ub * *y), c);
+                if i > 0 && j > 0 {
+                    let c = base + (j * xs.len() + i) as u32;
+                    let w = xs.len() as u32;
+                    self.m.add_triangle(c, c - 1, c - w);
+                    self.m.add_triangle(c - 1, c - w, c - w - 1);
+                }
+            }
+        }
+    }
+
+    /// Прорезь с круглыми концами вдоль `a` и светлой кромкой там, где толщина листа ловит свет.
+    pub fn slot(&mut self, c: V, a: V, b: V, r: f32, fill: Color32, lip: Color32) {
+        let (l, ua, ub) = (a.len(), a.unit(), b.unit());
+        let n = (3.0 + self.mm(c, r) * 0.45).min(10.0) as usize;
+        let half = |side: f32| {
+            (0..=n).map(move |i| {
+                let (s, k) = (std::f32::consts::PI * i as f32 / n as f32).sin_cos();
+                c + ua * (side * (l + s * r)) - ub * (side * k * r)
+            })
+        };
+        let pts: Vec<Pos2> = half(1.0).chain(half(-1.0)).map(|p| self.at(p)).collect();
+        self.poly(&pts, |_| fill);
+        self.path(&pts[n / 2..n + 1 + n / 2 + 1], 1.0, |_| lip);
+    }
+
+    /// Гнутая поверхность по готовым точкам.
+    pub fn skin<const N: usize, const M: usize>(&mut self, g: &[[(Pos2, Color32); N]; M]) {
+        let (base, w) = (self.m.vertices.len() as u32, N as u32);
+        for (j, row) in g.iter().enumerate() {
+            for (i, (p, c)) in row.iter().enumerate() {
+                self.m.colored_vertex(*p, *c);
+                if i > 0 && j > 0 {
+                    let c = base + j as u32 * w + i as u32;
+                    self.m.add_triangle(c, c - 1, c - w);
+                    self.m.add_triangle(c - 1, c - w, c - w - 1);
+                }
+            }
+        }
     }
 
     /// Лента между двумя рядами точек, без сглаживания краёв: их закрывают линии.
@@ -210,7 +311,8 @@ impl Draft {
 
     /// Круг в плоскости, заданной двумя осями.
     pub fn disc(&mut self, c: V, a: V, b: V, r: f32, color: Color32) {
-        let n = 20;
+        // Граней столько, чтобы углов не было видно, но не больше.
+        let n = (8.0 + self.mm(c, r) * 1.3).min(32.0) as usize;
         let pts: Vec<Pos2> = (0..n)
             .map(|i| {
                 let (s, k) = (i as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
