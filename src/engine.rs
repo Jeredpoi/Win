@@ -738,14 +738,16 @@ impl Worker {
         if got || stale {
             for c in &frame.controls {
                 let Some(fan) = cfg.fans.get(&c.id) else { continue };
-                let st = self.fans.entry(c.id.clone()).or_default();
                 let mode = if stale { &Mode::Bios } else { preset.mode(&c.id) };
-                let mem = self.memory.entry(format!("{id}|{}", c.id)).or_default();
                 let testing = calib.as_ref().is_some_and(|x| x.0 == c.id);
                 let spinning = self.spin.as_ref().is_some_and(|s| s.0 == c.id);
                 let forced = self.trial.as_ref().and_then(|t| t.want(&c.id));
                 // Сдвиг против биения живёт рядом с прибавкой человека, но в настройки не попадает.
-                let tuned = Fan { trim: fan.trim + self.beat.extra(&c.id), ..fan.clone() };
+                let mut tuned = Fan { trim: fan.trim + self.beat.extra(&c.id), ..fan.clone() };
+                if cfg.maybe_cpu(&c.id) {
+                    // Кулер не нашли, а он может сидеть здесь.
+                    (tuned.min, tuned.can_stop) = (tuned.min.max(35.0), false);
+                }
                 let ctx = Ctx {
                     smart: &preset.smart,
                     fan: &tuned,
@@ -757,9 +759,27 @@ impl Worker {
                     learn: self.odd == 0.0,
                     taken: testing || spinning || forced.is_some(),
                 };
+                // Разъём отвечает сразу за процессор и за корпус: слушаем того, кому нужнее.
+                let second = cfg.second_role(&c.id).filter(|_| *mode == Mode::Smart).map(|place| {
+                    let key = format!("{}|2", c.id);
+                    let mem = self.memory.entry(format!("{id}|{key}")).or_default();
+                    let st = self.fans.entry(key).or_default();
+                    let other = Fan { place, ..tuned.clone() };
+                    let more = st.step(mode, mem, &Ctx { fan: &other, ..ctx });
+                    critical |= st.panicking();
+                    (more, st.why)
+                });
+                let mem = self.memory.entry(format!("{id}|{}", c.id)).or_default();
+                let st = self.fans.entry(c.id.clone()).or_default();
                 let mut want = st.step(mode, mem, &ctx);
                 critical |= st.panicking();
                 let mut reason = st.why;
+                if let Some((more, w)) = second
+                    && want.is_some()
+                    && more > want
+                {
+                    (want, reason) = (more, w);
+                }
                 if hidden && matches!(reason, Why::Chasing | Why::Ahead | Why::Ceiling | Why::Enough) && !matches!(fan.place, Place::Cpu | Place::Pump) {
                     reason = Why::Memory;
                 }
@@ -923,16 +943,14 @@ impl Worker {
         }
         let made = {
             let mut g = self.e.lock();
-            if !g.cfg.cpu_fan_suspects().is_empty() {
-                Err("сначала укажите, какой вентилятор стоит на процессоре")
-            } else {
-                g.live.effects = None;
-                let list: Vec<_> = g.live.frame.controls.iter().filter_map(|c| {
-                    let f = g.cfg.fans.get(&c.id).filter(|f| f.seen)?;
-                    Some((c.id.clone(), f.place, c.value.unwrap_or(50.0)))
-                }).collect();
-                Trial::new(&list, &g.live.inputs)
-            }
+            g.live.effects = None;
+            let list: Vec<_> = g.live.frame.controls.iter().filter_map(|c| {
+                let f = g.cfg.fans.get(&c.id).filter(|f| f.seen)?;
+                // На разъёме CPU_FAN может сидеть и ненайденный кулер: замедлять его ради замера нельзя.
+                let place = if g.cfg.main_header(&c.id) && g.cfg.maybe_cpu(&c.id) { Place::Cpu } else { f.place };
+                Some((c.id.clone(), place, c.value.unwrap_or(50.0)))
+            }).collect();
+            Trial::new(&list, &g.live.inputs)
         };
         match made {
             Ok(t) => {
@@ -1037,7 +1055,7 @@ impl Worker {
             let g = self.e.lock();
             let f = g.cfg.fans.get(&id).cloned();
             // Плата не подписала разъёмы: кулером процессора может оказаться любой.
-            let maybe = f.as_ref().is_some_and(|f| f.place == Place::Cpu) || g.cfg.cpu_fan_suspects().contains(&id);
+            let maybe = f.as_ref().is_some_and(|f| f.place == Place::Cpu) || g.cfg.maybe_cpu(&id);
             (f, maybe)
         };
         let gpu = fan.as_ref().is_some_and(|f| f.place == Place::Gpu);
@@ -1236,7 +1254,7 @@ mod tests {
     fn places(w: &Worker) {
         let mut g = w.e.lock();
         for (id, p) in [("cpu", Place::Cpu), ("pump", Place::Pump), ("a", Place::Front), ("z", Place::Rear)] {
-            g.cfg.fans.get_mut(id).unwrap().place = p;
+            g.cfg.put(id, p);
         }
     }
 
@@ -1347,7 +1365,7 @@ mod tests {
         hw.0.lock().unwrap().cpu = Some(72.0);
         go(&mut w, 5);
         assert!(w.calib.is_none() && note(&w).contains("слишком горячее"));
-        w.e.lock().cfg.set_cpu_fan("b");
+        w.e.lock().cfg.put("b", Place::Cpu);
         w.command(Cmd::Calibrate("a".into()));
         go(&mut w, 5);
         assert!(w.calib.is_some());
@@ -1366,6 +1384,7 @@ mod tests {
     fn unplugged_fan_does_not_raise_its_minimum() {
         let (mut w, hw) = bench(&[("a", 10.0, 1500.0), ("b", 10.0, 1500.0)], "balance");
         go(&mut w, 2);
+        w.e.lock().cfg.put("a", Place::Cpu);
         hw.0.lock().unwrap().fans[0].1 = 200.0;
         go(&mut w, 60);
         assert_eq!(w.e.lock().cfg.fans["a"].min, 0.0);
@@ -1412,7 +1431,7 @@ mod tests {
     fn trial_holds_fans_and_gives_them_back() {
         let (mut w, hw) = bench(&[("cpu", 10.0, 1500.0), ("a", 10.0, 1400.0), ("b", 10.0, 1200.0)], "balance");
         go(&mut w, 3);
-        w.e.lock().cfg.set_cpu_fan("cpu");
+        w.e.lock().cfg.put("cpu", Place::Cpu);
         go(&mut w, 2);
         w.command(Cmd::Trial);
         assert!(note(&w).contains("Замер не начат"));
@@ -1436,7 +1455,7 @@ mod tests {
         let (mut w, hw) = bench(&[("cpu", 10.0, 1900.0), ("a", 10.0, 1400.0), ("b", 10.0, 1400.0)], "balance");
         hw.0.lock().unwrap().cpu = Some(60.0);
         go(&mut w, 3);
-        w.e.lock().cfg.set_cpu_fan("cpu");
+        w.e.lock().cfg.put("cpu", Place::Cpu);
         go(&mut w, 150);
         let (a, b) = (now(&hw, "a").unwrap(), now(&hw, "b").unwrap());
         assert!((a - b).abs() * 14.0 > 45.0, "{a} {b}");
@@ -1445,10 +1464,40 @@ mod tests {
     }
 
     #[test]
+    fn lost_cooler_keeps_every_header_awake() {
+        let id = "/lpc/it8689e/0/control/0";
+        let run = |lost: bool| {
+            let (mut w, hw) = bench(&[(id, 10.0, 1500.0), ("b", 10.0, 1500.0)], "balance");
+            hw.0.lock().unwrap().cpu = Some(78.0);
+            go(&mut w, 3);
+            {
+                let mut g = w.e.lock();
+                g.cfg.put(id, Place::Front);
+                g.cfg.set_seats(Place::Cpu, 1);
+                g.cfg.fans.values_mut().for_each(|f| (f.min, f.max_rpm, f.can_stop) = (10.0, Some(1500.0), true));
+                if !lost {
+                    let cooler = g.cfg.seats.iter().position(|s| s.place == Place::Cpu).unwrap();
+                    g.cfg.claim_seat(cooler, id);
+                }
+            }
+            go(&mut w, 60);
+            let hot = now(&hw, id).unwrap();
+            hw.0.lock().unwrap().cpu = Some(30.0);
+            go(&mut w, 400);
+            (hot, now(&hw, id).unwrap(), now(&hw, "b").unwrap())
+        };
+        let (hot, main, other) = run(true);
+        assert!(hot > 45.0 && main >= 35.0 && other >= 35.0, "{hot} {main} {other}");
+        // Кулер нашёлся на одном проводе с передним: остальные снова могут быть тише.
+        let (hot, main, other) = run(false);
+        assert!(hot > 45.0 && main >= 20.0 && other < 35.0, "{hot} {main} {other}");
+    }
+
+    #[test]
     fn unseen_header_is_shown_fast_then_slow() {
         let (mut w, hw) = bench(&[("cpu", 10.0, 1500.0), ("hub", 10.0, 0.0)], "balance");
         go(&mut w, 3);
-        w.e.lock().cfg.set_cpu_fan("cpu");
+        w.e.lock().cfg.put("cpu", Place::Cpu);
         w.command(Cmd::Spin("hub".into()));
         go(&mut w, 1);
         assert_eq!(now(&hw, "hub"), Some(100.0));
