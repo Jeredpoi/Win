@@ -112,7 +112,8 @@ pub struct Learned {
 
 impl Learned {
     fn check(&mut self, s: &Smart, place: Place) {
-        let key = (s.target.round() as i32, s.min.round() as i32, s.max.round() as i32);
+        let target = if place == Place::Gpu { s.gpu_target() } else { s.target };
+        let key = (target.round() as i32, s.min.round() as i32, s.max.round() as i32);
         if self.key != key || self.place != Some(place) {
             *self = Self { key, place: Some(place), ..Self::default() };
         }
@@ -192,19 +193,19 @@ impl Why {
             Why::Curve => "Идёт по вашему графику",
             Why::Panic => "Перегрев, полный ход",
             Why::Near => "Почти перегрев, добавляю к вашей настройке",
-            Why::Spike => "Короткий скачок, пока не разгоняюсь",
+            Why::Spike => "Короткий скачок, скорость не меняю",
             Why::Ahead => "Нагрузка выросла, разгоняюсь заранее",
-            Why::Chasing => "Горячее цели, прибавляю",
-            Why::Silent => "Простой, стою в тишине",
+            Why::Chasing => "Греется, ускоряюсь",
+            Why::Silent => "Стоит, потому что прохладно",
             Why::Cooling => "Остывает, плавно сбавляю",
-            Why::Floor => "Прохладно, хватает минимума",
+            Why::Floor => "Прохладно, работает тихо",
             Why::Air => "Чипам прохладно, выдуваю тепло из корпуса",
             Why::Purge => "Нагрузка кончилась, выдуваю тепло из корпуса",
-            Why::Ceiling => "Упёрся в верхний предел пресета",
+            Why::Ceiling => "Быстрее не разрешает пресет",
             Why::Enough => "Быстрее почти не поможет, поэтому тише",
             Why::Memory => "Греется память видеокарты, прибавляю",
             Why::Disk => "Греется накопитель, продуваю корпус",
-            Why::Holding => "Держу температуру",
+            Why::Holding => "Температура в норме",
         }
     }
 }
@@ -487,7 +488,7 @@ impl FanState {
 
     fn smart(&mut self, mem: &mut Learned, raw: f32, temp: f32, c: &Ctx) -> f32 {
         let (s, dt, place) = (c.smart, c.dt, c.fan.place);
-        let target = s.target - if c.help { 4.0 } else { 0.0 };
+        let target = if place == Place::Gpu { s.gpu_target() } else { s.target } - if c.help { 4.0 } else { 0.0 };
         let lazy = 1.0 - s.response;
         let span = s.max - s.min;
         let headroom = c.inp.headroom(place, c.limits).min(self.room.unwrap_or(f32::MAX));
@@ -641,7 +642,7 @@ mod tests {
     use crate::hw::demo::Demo;
 
     fn fan(place: Place) -> Fan {
-        Fan { label: "x".into(), place, min: 20.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: false, count: 1, spots: 0 }
+        Fan { label: "x".into(), own_name: false, place, min: 20.0, max_rpm: None, can_stop: false, seen: true, avoid: None, trim: 0.0, blind: false, count: 1, spots: 0 }
     }
     fn at(t: f32) -> Inputs {
         Inputs { cpu: Some(t), cpu_load: 50.0, ..Default::default() }

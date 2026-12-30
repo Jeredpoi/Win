@@ -1,14 +1,21 @@
-//! Воздух: каждая струйка идёт по своей гладкой кривой через настоящие вентиляторы и рёбра.
+//! Воздух: линии тока через весь корпус, по которым бегут порывы. Каждая линия несёт одинаковый расход,
+//! поэтому густота и есть сила потока, а начинается и кончается линия только у вентилятора или решётки.
 use super::super::theme::*;
-use super::parts::CARD;
+use super::parts::{CARD, RAM};
 use super::rotor::Rotor;
 use super::scene::*;
+use super::wind::{Dot, End, Part, STILL, Wind, area, inner};
 use eframe::egui::*;
-use std::f32::consts::{PI, TAU};
+use std::thread::{JoinHandle, spawn};
 
-/// Шаг, с которым кривая разложена на точки, мм.
-const GRAIN: f32 = 6.0;
-const POINTS: usize = 18;
+/// Шаг точек на линии, мм.
+const GRAIN: f32 = 9.0;
+/// Расход одной линии: вентилятор 120 мм на полном ходу даёт десяток.
+const SHARE: f32 = 520.0;
+/// Больше линий сливаются в сплошной фон.
+const MOST: f32 = 72.0;
+/// За сколько секунд новая картина сменяет старую.
+const FADE: f32 = 0.9;
 
 /// Один вентилятор как источник или сток воздуха.
 #[derive(Clone, Copy)]
@@ -19,7 +26,7 @@ pub struct Jet {
 }
 
 /// Всё, что решает, куда потечёт воздух.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Flow {
     pub inn: Vec<Jet>,
     pub out: Vec<Jet>,
@@ -30,291 +37,328 @@ pub struct Flow {
     pub tower: Option<Bx>,
 }
 
-struct Streak {
-    path: Vec<(V, f32)>,
-    head: f32,
-    tail: f32,
-    speed: f32,
-    bright: f32,
-    /// Во сколько раз шире обычной: редкие широкие струи дают объём.
+impl Flow {
+    fn jets(&self) -> impl Iterator<Item = &Jet> {
+        [&self.inn, &self.out, &self.cpu, &self.gpu].into_iter().flatten()
+    }
+
+    /// Поле то же самое, пока разницу не увидит глаз.
+    fn near(&self, o: &Flow) -> bool {
+        let count = |f: &Flow| [f.inn.len(), f.out.len(), f.cpu.len(), f.gpu.len(), f.tower.is_some() as usize];
+        count(self) == count(o)
+            && (self.heat.0 - o.heat.0).abs() < 0.12
+            && (self.heat.1 - o.heat.1).abs() < 0.12
+            && self.jets().zip(o.jets()).all(|(a, b)| a.fan.c == b.fan.c && (a.power - b.power).abs() < 0.05 && (a.power < STILL) == (b.power < STILL))
+    }
+
+    /// Что закрывает воздух от глаза.
+    fn solids(&self) -> Vec<Bx> {
+        let mut all = vec![CARD, RAM];
+        all.extend(self.tower);
+        all.extend(self.cpu.iter().map(|j| {
+            let (c, h) = (j.fan.c, j.fan.half);
+            bx((c.x - 12.0, c.x + 11.5), (c.y - h, c.y + h), (c.z - h, c.z + h))
+        }));
+        all
+    }
+}
+
+/// Точка линии, готовая к рисованию. Экран в миллиметрах на стекле.
+struct Knot {
+    at: Pos2,
+    side: Vec2,
+    /// Секунды от начала линии.
+    time: f32,
+    color: Color32,
+    /// Видимость: края линии, железо впереди, глубина.
+    light: f32,
     wide: f32,
+}
+
+struct Line {
+    knots: Vec<Knot>,
+    /// Порывы идут раз в столько секунд, у каждой линии по-своему.
+    every: f32,
+    phase: f32,
 }
 
 #[derive(Default)]
 pub struct Air {
-    streaks: Vec<Streak>,
-    /// Дробная часть ещё не выпущенных струек.
-    due: f32,
-    seed: u32,
+    clock: f64,
+    /// Для какого состояния посчитана картина.
+    key: Option<Flow>,
+    now: Vec<Line>,
+    old: Vec<Line>,
+    /// 0..1, доля новой картины.
+    turn: f32,
+    job: Option<JoinHandle<Vec<Line>>>,
 }
 
-fn sum(j: &[Jet]) -> f32 {
-    j.iter().map(|j| j.power).sum()
+/// Путь в миллиметрах с температурой, до проекции на экран.
+pub struct Path {
+    pub p: Vec<(V, f32, f32)>,
 }
 
 impl Air {
-    fn rand(&mut self) -> f32 {
-        self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (self.seed >> 8) as f32 / (1u32 << 24) as f32
-    }
-    fn wide(&mut self, r: f32) -> f32 {
-        (self.rand() * 2.0 - 1.0) * r
-    }
-    /// Случайный номер с заданными весами.
-    fn pick(&mut self, w: &[f32]) -> Option<usize> {
-        let total: f32 = w.iter().sum();
-        let mut x = self.rand() * total;
-        w.iter().position(|w| {
-            x -= w;
-            x <= 0.0 && *w > 0.0
-        })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.streaks.is_empty()
+    /// Без анимации поток стоит на месте, но виден сразу.
+    pub fn still(&mut self, flow: &Flow) {
+        if self.job.is_some() || self.key.as_ref().is_none_or(|k| !k.near(flow)) {
+            self.now = lines(flow);
+            self.key = Some(flow.clone());
+            (self.old, self.job, self.turn) = (vec![], None, 1.0);
+        }
     }
 
     pub fn advance(&mut self, dt: f32, flow: &Flow) {
-        let push = sum(&flow.inn).max(sum(&flow.out) * 0.6);
-        self.due += (push * 26.0).min(60.0) * dt;
-        while self.due >= 1.0 {
-            self.due -= 1.0;
-            let s = self.launch(flow);
-            self.streaks.extend(s);
+        self.clock += dt as f64;
+        self.turn = (self.turn + dt / FADE).min(1.0);
+        if self.turn >= 1.0 {
+            self.old.clear();
         }
-        for s in &mut self.streaks {
-            s.head += s.speed * dt;
+        if let Some(job) = self.job.take_if(|j| j.is_finished()) {
+            self.old = std::mem::replace(&mut self.now, job.join().unwrap_or_default());
+            self.turn = 0.0;
         }
-        self.streaks.retain(|s| s.head - s.tail < s.path.len() as f32 * GRAIN);
+        // Пока картина сменяется, новую не считаем: на разгоне иначе мелькало бы.
+        let free = self.job.is_none() && (self.turn >= 1.0 || self.now.is_empty());
+        if free && self.key.as_ref().is_none_or(|k| !k.near(flow)) {
+            let f = flow.clone();
+            self.key = Some(flow.clone());
+            self.job = Some(spawn(move || lines(&f)));
+        }
     }
 
-    /// Пути `n` струек, для проверок.
-    #[cfg(test)]
-    pub fn sample(&mut self, n: usize, flow: &Flow) -> Vec<Vec<V>> {
-        (0..n).filter_map(|_| self.launch(flow)).map(|s| s.path.iter().map(|p| p.0).collect()).collect()
-    }
-
-    fn launch(&mut self, flow: &Flow) -> Option<Streak> {
-        let (mut a, q) = (self.rand() * TAU, self.rand().sqrt() * 0.88);
-        // Место в круге сохраняется от вентилятора к вентилятору, поэтому струи не путаются.
-        let mut way: Vec<(V, f32)> = vec![];
-        let from = self.pick(&flow.inn.iter().map(|j| if j.power > 0.03 { j.power } else { 0.0 }).collect::<Vec<_>>());
-        let (start, power) = match from {
-            Some(i) => {
-                let j = flow.inn[i];
-                let p = j.fan.on_disc(a, q);
-                way.push((p - j.fan.n * 4.0, 0.0));
-                way.push((p + j.fan.n * if j.fan.n.y < -0.5 { 26.0 } else { 55.0 }, 0.0));
-                (p, j.power)
+    /// Все линии одной сеткой. `hush` приглушает их у показаний, чтобы цифры читались.
+    pub fn draw(&self, s: &mut Draft, hush: &[Rect]) {
+        let (org, k) = (s.at(v(0.0, 0.0, GLASS)), s.mm(v(0.0, 0.0, GLASS), 1.0));
+        let turn = self.turn * self.turn * (3.0 - 2.0 * self.turn);
+        for (set, fade) in [(&self.old, 1.0 - turn), (&self.now, turn)] {
+            if fade <= 0.0 {
+                continue;
             }
-            // Внутрь никто не дует: вытяжка тянет воздух через переднюю решётку.
-            None => {
-                let p = v(494.0, 175.0 + self.wide(140.0), 95.0 + self.wide(55.0));
-                way.push((p, 0.0));
-                way.push((p - v(60.0, 0.0, 0.0), 0.0));
-                (p, sum(&flow.out).min(1.0) * 0.6)
-            }
-        };
-        let near = |y: f32, span: f32| (-((start.y - y) / span).powi(2)).exp();
-        let (cpu, gpu) = flow.heat;
-        let draw = sum(&flow.cpu).min(1.0);
-        let mut goals = vec![if flow.tower.is_some() { (0.25 + draw) * near(110.0, 130.0) } else { 0.0 }, (0.08 + 0.5 * sum(&flow.out)) * near(60.0, 90.0), 0.10 * near(300.0, 80.0)];
-        // Прямо под картой: вверх дороги нет.
-        let under = start.y > CARD.hi.y && start.x < CARD.hi.x + 14.0;
-        if under {
-            goals[0] = 0.0;
-            goals[1] = 0.0;
-        }
-        goals.extend(flow.gpu.iter().map(|j| 0.95 * j.power * near(300.0, 130.0)));
-        let goal = self.pick(&goals)?;
-
-        let mut heat = 0.0;
-        let mut through_tower = goal == 0;
-        let mut leak = goal == 2;
-        // Спереди карта закрывает середину корпуса: воздух сразу решает, пройти над ней или под ней.
-        if !under {
-            let y = if goal < 2 { start.y.min(CARD.lo.y - 22.0) } else { start.y.clamp(CARD.hi.y + 22.0, CARD.hi.y + 74.0) };
-            if (y - start.y).abs() > 1.0 {
-                way.push((v(CARD.hi.x + 38.0, y, start.z), 0.0));
-            }
-        }
-        if goal >= 3 {
-            // Видеокарта тянет снизу, греет и отпускает вверх и к стеклу.
-            let f = flow.gpu[goal - 3].fan;
-            let p = f.on_disc(a, q * 0.9);
-            if start.x > p.x + 110.0 && p.x + 74.0 < CARD.hi.x + 10.0 {
-                way.push((p + v(74.0, 36.0, 4.0), 0.0));
-            }
-            way.push((p + v(20.0, 13.0, 0.0), 0.0));
-            way.push((p + v(-6.0, -22.0, 14.0), gpu * 0.6));
-            way.push((v(p.x - 12.0, 217.0, 150.0 + self.wide(5.0)), gpu));
-            way.push((v(p.x - 24.0, 193.0 + self.wide(5.0), 150.0 + self.wide(12.0)), gpu));
-            heat = gpu;
-            // Тёплый воздух поднимается, поэтому дальше входит в нижнюю половину круга.
-            a = TAU * (-0.05 + 0.3 * self.rand());
-            through_tower = flow.tower.is_some_and(|t| p.x > t.hi.x + 100.0) && draw > 0.1;
-        }
-        if through_tower && let Some(t) = flow.tower {
-            let (y, z) = match flow.cpu.first() {
-                Some(j) => (j.fan.on_disc(a, q).y, j.fan.on_disc(a, q).z),
-                None => ((t.lo.y + t.hi.y) / 2.0 + a.sin() * q * 55.0, (t.lo.z + t.hi.z) / 2.0 + a.cos() * q * 55.0),
-            };
-            if goal == 0 {
-                way.push((v(t.hi.x + 80.0, y, z), heat));
-            }
-            way.push((v(t.hi.x + 20.0, y, z), heat));
-            heat = f32::max(heat, cpu);
-            way.push((v(t.lo.x - 6.0, y, z), heat));
-        }
-        // Кто не попал в башню, проходит над ней.
-        let over = flow.tower.filter(|_| goal == 1);
-        let x = way.last()?.0.x;
-        let exits: Vec<f32> = flow
-            .out
-            .iter()
-            .map(|j| {
-                if j.power < 0.03 {
-                    0.0
-                } else if j.fan.n.x < -0.5 {
-                    // К задней стенке путь только мимо башни или сквозь неё.
-                    if through_tower || over.is_some() || flow.tower.is_none_or(|t| x < t.lo.x + 30.0) { j.power * 3.0 } else { 0.0 }
-                } else if through_tower {
-                    0.05 * j.power
-                } else {
-                    j.power
-                }
-            })
-            .collect();
-        match self.pick(&exits).filter(|_| !leak) {
-            Some(i) => {
-                let f = flow.out[i].fan;
-                let back = f.n.x < -0.5;
-                if let Some(t) = over.filter(|_| back) {
-                    a = PI + self.wide(1.1);
-                    skim(&mut way, t, self.rand());
-                }
-                let p = f.on_disc(a, q);
-                if let Some(t) = flow.tower.filter(|t| goal >= 3 && !back && !through_tower && x < t.hi.x + 20.0) {
-                    // Из-под башни к крыше только в обход.
-                    way.push((v(t.hi.x + 44.0, 172.0, 148.0), heat));
-                    way.push((v(t.hi.x + 50.0, 100.0, 130.0), heat));
-                }
-                if goal < 3 || through_tower {
-                    way.push((p - f.n * if back { 46.0 } else { 32.0 }, heat));
-                }
-                way.push((p - f.n * 6.0, heat));
-            }
-            None => {
-                leak &= !through_tower;
-                // Лишний воздух уходит сквозь решётку над картой или заглушки слотов под ней.
-                let (y, z) = if leak {
-                    (298.0 + self.wide(20.0), 70.0)
-                } else if let Some(t) = over {
-                    skim(&mut way, t, self.rand());
-                    (70.0 + self.wide(12.0), 110.0)
-                } else {
-                    (191.0 + self.wide(6.0), 150.0)
-                };
-                way.push((v(if over.is_some() { 48.0 } else { 70.0 }, y, z), heat));
-                way.push((v(6.0, y, z), heat));
-            }
-        }
-        let path = smooth(&way);
-        let speed = (95.0 + 250.0 * power) * (0.85 + 0.3 * self.rand());
-        let wide = self.rand() < 0.4;
-        let bright = 0.45 + 0.55 * self.rand();
-        Some(Streak {
-            path,
-            head: 0.0,
-            tail: (70.0 + 80.0 * power) * if wide { 1.5 } else { 1.0 },
-            speed,
-            bright: bright * if wide { 0.30 } else { 1.0 },
-            wide: if wide { 3.6 } else { 1.0 },
-        })
-    }
-
-    /// Все следы одной сеткой. `hush` приглушает струи у показаний, чтобы цифры читались.
-    pub fn draw(&self, s: &mut Draft, solids: &[Bx], hush: &[Rect]) {
-        for f in &self.streaks {
-            let end = (f.path.len() - 1) as f32 * GRAIN;
-            let base = s.m.vertices.len() as u32;
-            let pts: Vec<(V, f32)> = (0..POINTS).map(|i| along(&f.path, f.head - f.tail * i as f32 / (POINTS - 1) as f32)).collect();
-            let flat: Vec<Pos2> = pts.iter().map(|p| s.at(p.0)).collect();
-            for i in 0..POINTS {
-                let at = f.head - f.tail * i as f32 / (POINTS - 1) as f32;
-                let q = i as f32 / (POINTS - 1) as f32;
-                let (p, heat) = pts[i];
-                // Рождается и гаснет плавно, голова мягкая, хвост сходит на нет.
-                let ends = (at / 40.0).clamp(0.0, 1.0) * ((end - at) / 24.0).clamp(0.0, 1.0);
-                let body = (q / 0.12).min(1.0) * (1.0 - q).powf(1.2);
-                let calm = hush.iter().fold(1.0f32, |a, r| a.min((0.10 + r.distance_to_pos(flat[i]) / 26.0).min(1.0)));
-                let mut a = ends * body * calm * f.bright;
-                if a > 0.01 && solids.iter().any(|b| b.hides(p)) {
-                    a = 0.0;
-                }
-                let c = heat_color(heat).gamma_multiply(a * 0.85);
-                // Свет, а не краска: фон под струёй просвечивает.
-                let c = Color32::from_rgba_premultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * 0.55) as u8);
-                let side = (flat[i.saturating_sub(1)] - flat[(i + 1).min(POINTS - 1)]).normalized().rot90() * s.mm(p, (2.9 - 1.6 * q) * f.wide).max(1.1);
-                s.m.colored_vertex(flat[i] + side, Color32::TRANSPARENT);
-                s.m.colored_vertex(flat[i], c);
-                s.m.colored_vertex(flat[i] - side, Color32::TRANSPARENT);
-                if i > 0 {
-                    let b = base + i as u32 * 3;
-                    for (x, y, z) in [(b - 3, b - 2, b), (b - 2, b, b + 1), (b - 2, b - 1, b + 1), (b - 1, b + 1, b + 2)] {
-                        s.m.add_triangle(x, y, z);
+            for l in set {
+                let start = (self.clock % l.every as f64) as f32 + l.phase;
+                let mut last = None;
+                for n in &l.knots {
+                    let at = org + n.at.to_vec2() * k;
+                    // Порыв: мягкая голова и длинный хвост, между порывами видно только русло.
+                    let since = (start - n.time).rem_euclid(l.every);
+                    let gust = (since / 0.10).min(1.0) * (1.0 - since / 0.95).max(0.0).powi(2);
+                    let calm = hush.iter().fold(1.0f32, |a, r| a.min((0.10 + r.distance_to_pos(at) / 26.0).min(1.0)));
+                    let a = (n.light * (0.17 + 0.83 * gust)).min(1.0) * fade * calm;
+                    if a < 0.006 {
+                        last = None;
+                        continue;
                     }
+                    let c = n.color.gamma_multiply(a);
+                    // Свет, а не краска: фон под струёй просвечивает.
+                    let c = Color32::from_rgba_premultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * 0.6) as u8);
+                    let side = n.side * (n.wide * (0.75 + 0.6 * gust) * k).max(1.1);
+                    let b = s.m.vertices.len() as u32;
+                    s.m.colored_vertex(at + side, Color32::TRANSPARENT);
+                    s.m.colored_vertex(at, c);
+                    s.m.colored_vertex(at - side, Color32::TRANSPARENT);
+                    if let Some(a) = last {
+                        for (x, y, z) in [(a, a + 1, b), (a + 1, b, b + 1), (a + 1, a + 2, b + 1), (a + 2, b + 1, b + 2)] {
+                            s.m.add_triangle(x, y, z);
+                        }
+                    }
+                    last = Some(b);
                 }
             }
         }
     }
 }
 
-/// Над башней к задней стенке.
-fn skim(way: &mut Vec<(V, f32)>, t: Bx, r: f32) {
-    let (y, z) = (t.lo.y - 16.0 - 18.0 * r, 80.0 + 70.0 * r);
-    way.push((v(t.hi.x + 24.0, y, z), 0.0));
-    way.push((v(t.lo.x + 4.0, y, z), 0.0));
+/// Дробное число из номера, без повторов на глаз.
+fn odd(i: usize, k: f32) -> f32 {
+    (i as f32 * k + 0.37).fract()
 }
 
-fn along(path: &[(V, f32)], at: f32) -> (V, f32) {
-    let k = (at / GRAIN).clamp(0.0, (path.len() - 1) as f32);
-    let i = (k as usize).min(path.len().saturating_sub(2));
-    let (a, b, f) = (path[i], path[(i + 1).min(path.len() - 1)], k - i as f32);
-    (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+/// `i`-я из `n` точек, ровно рассыпанных по кольцу лопастей.
+fn seat(f: &Rotor, i: usize, n: usize) -> V {
+    let q = (0.13 + 0.70 * (i as f32 + 0.5) / n as f32).sqrt();
+    f.on_disc(i as f32 * 2.399_963 + 0.6, q)
 }
 
-/// Кривая Катмулла и Рома через все точки, разложенная равным шагом. Центростремительная: без петель и изломов.
-fn smooth(way: &[(V, f32)]) -> Vec<(V, f32)> {
-    let mut out = vec![way[0]];
-    let mut rest = 0.0;
-    let mut last = way[0];
-    let n = way.len();
-    for i in 0..n - 1 {
-        let (p1, p2) = (way[i].0, way[i + 1].0);
-        let p0 = if i > 0 { way[i - 1].0 } else { p1 * 2.0 - p2 };
-        let p3 = if i + 2 < n { way[i + 2].0 } else { p2 * 2.0 - p1 };
-        let gap = |a: V, b: V| (b - a).len().sqrt().max(1e-3);
-        let (t1, t2, t3) = (gap(p0, p1), gap(p0, p1) + gap(p1, p2), gap(p0, p1) + gap(p1, p2) + gap(p2, p3));
-        for j in 1..=24 {
-            let q = j as f32 / 24.0;
-            let t = t1 + (t2 - t1) * q;
-            let mix = |a: V, b: V, x: f32, y: f32| a * ((y - t) / (y - x)) + b * ((t - x) / (y - x));
-            let (a1, a2, a3) = (mix(p0, p1, 0.0, t1), mix(p1, p2, t1, t2), mix(p2, p3, t2, t3));
-            let (b1, b2) = (mix(a1, a2, 0.0, t2), mix(a2, a3, t1, t3));
-            let now = (mix(b1, b2, t1, t2), way[i].1 + (way[i + 1].1 - way[i].1) * q * q * (3.0 - 2.0 * q));
-            let step = (now.0 - last.0).len();
-            let mut d = GRAIN - rest;
-            while d <= step {
-                let f = d / step;
-                out.push((last.0 + (now.0 - last.0) * f, last.1 + (now.1 - last.1) * f));
-                d += GRAIN;
+/// Пути воздуха: сначала всё, что входит в корпус, потом то, что гоняют внутри кулер и карта.
+pub fn paths(flow: &Flow, wind: &Wind) -> Vec<Path> {
+    let on: Vec<&Jet> = flow.inn.iter().filter(|j| j.power >= STILL).collect();
+    let gaps = wind.gaps();
+    let drawn: f32 = gaps.iter().map(|g| g.2).sum();
+    let total = on.iter().map(|j| j.power * area(&j.fan)).sum::<f32>() + drawn;
+    let share = SHARE.max(total / MOST);
+    let count = |q: f32| (q / share).round() as usize;
+
+    let fans = inner(flow);
+    let mut passed = vec![0u32; fans.len()];
+    let mut out = vec![];
+    let mut run = |from: Vec<Dot>, start: V, passed: &mut Vec<u32>| {
+        let mut hits = vec![0; fans.len()];
+        if let Some((way, _)) = wind.trace(start, 1.0, &mut hits, 1) {
+            passed.iter_mut().zip(&hits).for_each(|(a, b)| *a += b);
+            out.push(finish(from.into_iter().chain(way).collect(), 0.0, flow, wind));
+        }
+    };
+    for j in &on {
+        let n = count(j.power * area(&j.fan)).max(3);
+        for i in 0..n {
+            let p = seat(&j.fan, i, n);
+            // От лопастей до выхода из рамки.
+            let d = |x: f32| Dot { p: p + j.fan.n * x, speed: j.power, part: Part::Room };
+            let Some(edge) = (8..70).map(|x| x as f32).find(|x| wind.part(p + j.fan.n * *x) != Part::Solid) else { continue };
+            run(vec![d(6.0), d(edge)], p + j.fan.n * (edge + 0.5), &mut passed);
+        }
+    }
+    let n = count(drawn);
+    let (mut sum, mut i) = (0.0, 0);
+    for (p, dir, q) in &gaps {
+        sum += q;
+        while i < n && sum >= (i as f32 + 0.5) / n as f32 * drawn {
+            let jog = v(0.0, 6.0 * odd(i, 0.618) - 3.0, 6.0 * odd(i, 0.755) - 3.0);
+            let jog = jog - *dir * jog.dot(*dir);
+            run(vec![], *p + jog + *dir * 0.5, &mut passed);
+            i += 1;
+        }
+    }
+
+    // Кулер и карта прогоняют больше, чем входит в корпус: недостающее ходит по кругу через них.
+    for (f, x) in fans.iter().enumerate() {
+        let n = count(x.speed * area(&x.fan));
+        let lack = n.saturating_sub(passed[f] as usize);
+        let mut loops = 0;
+        for i in 0..lack {
+            let p = seat(&x.fan, i, lack);
+            let (mut back, mut hits) = (vec![0; fans.len()], vec![0; fans.len()]);
+            let Some((mut way, from)) = wind.trace(p - x.fan.n * 1.0, -1.0, &mut back, 0) else { continue };
+            let Some((rest, to)) = wind.trace(p + x.fan.n * 1.0, 1.0, &mut hits, 0) else { continue };
+            // Круги у самого вентилятора это каракули: одного хватает, чтобы показать, что воздух гоняется зря.
+            if from == End::Fan && to == End::Fan {
+                loops += 1;
+                if loops > 1 {
+                    continue;
+                }
             }
-            rest = step - (d - GRAIN);
-            last = now;
+            // Назад шли от вентилятора: у перевёрнутого пути каждый отрезок отдаёт свою деталь следующей точке.
+            way.insert(0, Dot { p, speed: x.speed, part: way[0].part });
+            way.reverse();
+            (1..way.len()).rev().for_each(|i| way[i].part = way[i - 1].part);
+            let start = if from == End::Open { 0.0 } else { wind.warm(way[0].p) };
+            passed[f] += 1;
+            way.extend(rest);
+            out.push(finish(way, start, flow, wind));
         }
     }
     out
+}
+
+/// Сгладить изломы на гранях ячеек, разложить равным шагом и нагреть там, где путь идёт сквозь рёбра.
+fn finish(way: Vec<Dot>, start: f32, flow: &Flow, wind: &Wind) -> Path {
+    let mut p = vec![way[0]];
+    let mut left = GRAIN;
+    for w in way.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let len = (b.p - a.p).len();
+        // Где путь входит в деталь или выходит из неё, точка нужна обязательно: иначе угол срежется.
+        if a.part != b.part && left < GRAIN - 0.05 {
+            p.push(a);
+            left = GRAIN;
+        }
+        let mut d = left;
+        while d <= len {
+            let q = d / len;
+            p.push(Dot { p: a.p + (b.p - a.p) * q, speed: a.speed + (b.speed - a.speed) * q, part: b.part });
+            d += GRAIN;
+        }
+        left = d - len;
+    }
+    for _ in 0..5 {
+        let old = p.clone();
+        for i in 1..p.len().saturating_sub(1) {
+            let (a, b, c) = (old[i - 1], old[i], old[i + 1]);
+            let q = (a.p + b.p * 2.0 + c.p) * 0.25;
+            // Угол детали не срезаем, вход и выход остаются на месте.
+            if c.part == b.part && wind.part(q) == b.part {
+                p[i] = Dot { p: q, speed: (a.speed + 2.0 * b.speed + c.speed) / 4.0, ..b };
+            }
+        }
+    }
+    let (mut heat, mut time) = (start, 0.0);
+    let mut out = vec![];
+    for i in 0..p.len() {
+        if i > 0 {
+            let len = (p[i].p - p[i - 1].p).len();
+            // Медленный воздух рисуем чуть живее настоящего, иначе он стоит на месте.
+            time += len / (60.0 + 330.0 * ((p[i].speed + p[i - 1].speed) / 2.0).powf(0.7));
+            let hot = match p[i].part {
+                Part::Tower => flow.heat.0,
+                Part::Card => flow.heat.1,
+                _ => 0.0,
+            };
+            // Греется в рёбрах, потом смешивается с соседним воздухом.
+            let (goal, reach) = if hot > heat { (hot, 16.0) } else { (wind.warm(p[i].p).min(heat), 260.0) };
+            heat += (goal - heat) * (1.0 - (-len / reach).exp());
+        }
+        out.push((p[i].p, heat, time));
+    }
+    Path { p: out }
+}
+
+/// Вся картина для одного состояния. Считается в стороне от кадра.
+fn lines(flow: &Flow) -> Vec<Line> {
+    let wind = Wind::new(flow);
+    let solids = flow.solids();
+    let flat = Draft::new(Pos2::ZERO, 1.0);
+    let all = paths(flow, &wind);
+    all.iter()
+        .enumerate()
+        .filter(|(_, w)| w.p.len() > 3)
+        .map(|(i, w)| {
+            let n = w.p.len();
+            let at: Vec<Pos2> = w.p.iter().map(|p| flat.at(p.0)).collect();
+            let seen: Vec<f32> = w
+                .p
+                .iter()
+                .map(|p| {
+                    // Тот же луч зрения, но до самой платы: есть ли деталь позади струи.
+                    let far = EYE + (p.0 - EYE) * (EYE.z / (EYE.z - p.0.z));
+                    if solids.iter().any(|b| b.hides(p.0)) {
+                        0.0
+                    } else if solids.iter().any(|b| b.hides(far)) {
+                        // Перед самой деталью струя бледнее, чтобы не казалось, что она идёт сквозь неё.
+                        0.4
+                    } else {
+                        1.0
+                    }
+                })
+                .collect();
+            let knots = (0..n)
+                .map(|j| {
+                    let (p, heat, time) = w.p[j];
+                    let (a, b) = (j.saturating_sub(1), (j + 1).min(n - 1));
+                    let ends = (j as f32 / 3.0).min(1.0) * ((n - 1 - j) as f32 / 2.0).min(1.0);
+                    // Из-за железа выходит без резкого края, но поверх железа не ложится.
+                    let seen = seen[j].min((seen[a] + seen[b]) / 2.0);
+                    Knot {
+                        at: at[j],
+                        side: (at[b] - at[a]).normalized().rot90(),
+                        time,
+                        color: tint(heat),
+                        // Янтарное на тёмном заметно слабее голубого.
+                        light: ends * seen * (0.55 + 0.45 * p.z / GLASS) * (1.0 + 2.2 * heat).min(1.9),
+                        wide: flat.mm(p, 3.3),
+                    }
+                })
+                .collect();
+            let every = 1.7 + 1.5 * odd(i, 0.618);
+            Line { knots, every, phase: every * odd(i, 0.755) }
+        })
+        .collect()
+}
+
+/// Середина между голубым и янтарным серая и ничего не говорит, поэтому воздух проходит её быстро.
+fn tint(h: f32) -> Color32 {
+    heat_color(if h < 0.55 { 0.55 * (1.0 - (1.0 - h / 0.55).powf(2.2)) } else { h })
 }
 
 /// 0 холодный, 0.55 тёплый, 1 горячий.
@@ -324,34 +368,47 @@ pub fn heat_color(h: f32) -> Color32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::rotor::Kind;
     use super::*;
 
-    #[test]
-    fn path_is_even_and_has_no_sharp_turns() {
-        let way = [v(470.0, 90.0, 90.0), v(415.0, 90.0, 90.0), v(200.0, 120.0, 110.0), v(150.0, 120.0, 110.0), v(70.0, 120.0, 110.0), v(10.0, 100.0, 120.0)];
-        let p = smooth(&way.map(|p| (p, 0.0)));
-        for w in p.windows(3) {
-            let (a, b) = (w[1].0 - w[0].0, w[2].0 - w[1].0);
-            assert!(a.len() < GRAIN * 1.05 && a.len() > GRAIN * 0.8);
-            assert!(a.unit().dot(b.unit()) > 0.9);
-        }
+    fn flow(power: f32) -> Flow {
+        let jet = |c| Jet { fan: Rotor::new(c, v(-1.0, 0.0, 0.0), 60.0, Kind::Case), power };
+        Flow { inn: vec![jet(v(487.0, 90.0, 95.0))], out: vec![jet(v(13.0, 116.0, 118.0))], ..Default::default() }
     }
 
     #[test]
-    fn streaks_end_at_the_exhaust() {
-        use super::super::rotor::Kind;
-        let jet = |c, n| Jet { fan: Rotor::new(c, n, 60.0, Kind::Case), power: 0.6 };
-        let flow = Flow {
-            inn: vec![jet(v(487.0, 90.0, 95.0), v(-1.0, 0.0, 0.0))],
-            out: vec![jet(v(12.0, 110.0, 118.0), v(-1.0, 0.0, 0.0))],
-            ..Default::default()
+    fn small_changes_keep_the_picture() {
+        assert!(flow(0.50).near(&flow(0.53)));
+        assert!(!flow(0.50).near(&flow(0.60)));
+        // Остановка видна всегда, даже если скорость и была мала.
+        assert!(!flow(0.04).near(&flow(0.0)));
+    }
+
+    #[test]
+    fn faster_fans_give_more_and_faster_air() {
+        let total = |power| {
+            let f = flow(power);
+            let p = paths(&f, &Wind::new(&f));
+            (p.len(), p.iter().map(|p| p.p.last().unwrap().2).sum::<f32>() / p.len() as f32)
         };
+        let ((few, slow), (many, fast)) = (total(0.3), total(0.9));
+        assert!(many as f32 > few as f32 * 1.8, "{few} {many}");
+        assert!(fast < slow * 0.7, "{fast} {slow}");
+    }
+
+    #[test]
+    fn picture_comes_from_the_side_and_replaces_the_old_one() {
         let mut air = Air::default();
-        for _ in 0..200 {
-            air.advance(0.05, &flow);
-            assert!(air.streaks.len() < 200);
-        }
-        assert!(!air.is_empty());
-        assert!(air.streaks.iter().any(|s| s.path.last().unwrap().0.x < 30.0));
+        let settle = |air: &mut Air, f: &Flow| {
+            air.advance(0.01, f);
+            while air.job.as_ref().is_some_and(|j| !j.is_finished()) {
+                std::thread::yield_now();
+            }
+            (0..100).for_each(|_| air.advance(0.02, f));
+        };
+        settle(&mut air, &flow(0.8));
+        assert!(!air.now.is_empty() && air.old.is_empty() && air.turn == 1.0);
+        settle(&mut air, &flow(0.0));
+        assert!(air.now.is_empty() && air.old.is_empty());
     }
 }

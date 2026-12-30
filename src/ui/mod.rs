@@ -6,6 +6,7 @@ mod energy;
 mod lap;
 mod network;
 mod pages;
+mod places;
 pub mod theme;
 mod widgets;
 
