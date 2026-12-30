@@ -406,7 +406,11 @@ impl Config {
             // Сначала убираем тех, кого никто не крутит.
             let at = |s: &Seat| s.place == place;
             let i = self.seats.iter().rposition(|s| at(s) && s.by.is_none()).or(self.seats.iter().rposition(at)).unwrap();
-            self.seats.remove(i);
+            let was = self.seats.remove(i).by;
+            // Иначе разъём тут же вернёт вентилятор, которого в корпусе нет.
+            if let Some(id) = was.filter(|id| !self.owns(id) && !self.loose.contains(id)) {
+                self.loose.push(id);
+            }
         }
         let mut here = self.seats.iter().filter(|s| s.place == place).map(|s| s.by.clone());
         // Все соседи на одном разъёме: новый, скорее всего, там же.
@@ -992,7 +996,8 @@ mod tests {
         c.set_seats(Place::Front, 3);
         assert_eq!((c.seats_at(Place::Front), c.fans[NONE].label.as_str()), (3, "Передние"));
         c.set_seats(Place::Rear, 0);
-        assert!(!c.owns(REAR));
+        c.settle(&board());
+        assert!(!c.owns(REAR) && c.seats_at(Place::Rear) == 0, "убранный сам не возвращается");
         c.set_water(true);
         assert_eq!((c.water(), c.fans[CPU].label.as_str()), (true, "Радиатор"));
         c.set_water(false);
