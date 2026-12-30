@@ -26,6 +26,9 @@ pub struct CaseView {
     /// Угол и сглаженные обороты: датчик приходит раз в секунду, а крутиться надо плавно.
     spin: HashMap<String, (f32, f32)>,
     air: Air,
+    still: Layers,
+    /// Вершины и индексы прошлого кадра.
+    size: (usize, usize),
 }
 
 /// Один вентилятор на схеме.
@@ -115,6 +118,7 @@ impl CaseView {
         let org = rect.center() - OUTER.center().to_vec2() * k;
         let mm = |x: f32, y: f32| org + vec2(x, y) * k;
         let mut s = Draft::new(org, k);
+        s.room_for(self.size);
 
         // У места без разъёма обороты знает только человек, поэтому крутим с обычной скоростью.
         let mut cards = cfg.fans.clone();
@@ -186,9 +190,15 @@ impl CaseView {
         }
         g.rect(Rect::from_min_max(mm(-13.0, -12.0), mm(533.0, 437.0)), 11.0 * k, p.raised, Stroke::new(1.5, p.ink), StrokeKind::Middle);
 
-        shell(&mut s, p.raised, p.ink);
-        room(&mut s);
-        board(&mut s);
+        // Неподвижное железо рисуется один раз и ждёт готовым. От нагрева меняется только цвет, и то ступенями.
+        let still = &mut self.still;
+        let step = |h: f32| (h * 24.0).round();
+        let (warm, hot) = (step(cpu), step(gpu));
+        s.keep(still, "room", &p.raised.to_array().map(u32::from), |s| {
+            shell(s, p.raised, p.ink);
+            room(s);
+            board(s);
+        });
         // Горячее железо подсвечивает стенки изнутри.
         let light = |h: f32| {
             let c = heat_color(h).gamma_multiply(0.08 + 0.30 * h);
@@ -206,8 +216,10 @@ impl CaseView {
         };
         if water {
             draw(&mut s, &[Place::Rear, Place::Front]);
-            memory(&mut s);
-            water_loop(&mut s);
+            s.keep(still, "loop", &[], |s| {
+                memory(s);
+                water_loop(s);
+            });
             draw(&mut s, &[Place::Top, Place::Pump]);
         } else {
             draw(&mut s, &[Place::Rear, Place::Top, Place::Front]);
@@ -216,7 +228,7 @@ impl CaseView {
             if let Some((f, l)) = blowers.get(1) {
                 f.2.draw(&mut s, l);
             }
-            tower(&mut s, cpu);
+            s.keep(still, "tower", &[warm as u32], |s| tower(s, warm / 24.0));
             if blowers.len() > 1 {
                 clips(&mut s, false);
             }
@@ -226,13 +238,16 @@ impl CaseView {
                     clips(&mut s, true);
                 }
             }
-            memory(&mut s);
+            s.keep(still, "memory", &[], memory);
         }
-        card(&mut s, gpu);
+        s.keep(still, "card", &[hot as u32], |s| card(s, hot / 24.0));
         draw(&mut s, &[Place::Gpu]);
-        card_power(&mut s);
+        s.keep(still, "power", &[], card_power);
         draw(&mut s, &[Place::Bottom]);
-        shroud(&mut s);
+        s.keep(still, "front", &[], |s| {
+            shroud(s);
+            glass(s);
+        });
 
         let jets = |want: &[Place]| -> Vec<Jet> {
             fans.iter()
@@ -274,6 +289,7 @@ impl CaseView {
             (0..150).for_each(|_| self.air.advance(0.04, &flow));
         }
         self.air.draw(&mut s, &solids, &hush);
+        self.size = (s.m.vertices.len(), s.m.indices.len());
         g.add(std::mem::take(&mut s.m));
         for r in focus.into_iter().flatten() {
             g.rect_stroke(r, 6.0, Stroke::new(2.0, CHAMBER_INK), StrokeKind::Outside);
