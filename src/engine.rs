@@ -1561,7 +1561,7 @@ mod tests {
                 g.cfg.fans.values_mut().for_each(|f| (f.min, f.max_rpm, f.can_stop) = (10.0, Some(1500.0), true));
                 if !lost {
                     let cooler = g.cfg.seats.iter().position(|s| s.place == Place::Cpu).unwrap();
-                    g.cfg.claim_seat(cooler, id);
+                    g.cfg.bind(cooler, Some(id));
                 }
             }
             go(&mut w, 60);

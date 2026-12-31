@@ -146,6 +146,9 @@ pub struct Seat {
     pub place: Place,
     /// Разъём платы, который его крутит. Пусто: не знаем или мимо платы.
     pub by: Option<String>,
+    /// Разъём выбрал человек: сами не переставляем.
+    #[serde(default)]
+    pub sure: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -419,7 +422,7 @@ impl Config {
         // Все соседи на одном разъёме: новый, скорее всего, там же.
         let by = here.next().flatten().filter(|id| here.all(|x| x.as_ref() == Some(id)));
         while self.seats_at(place) < n {
-            self.seats.push(Seat { place, by: by.clone() });
+            self.seats.push(Seat { place, by: by.clone(), sure: false });
         }
         self.arrange();
     }
@@ -445,7 +448,7 @@ impl Config {
             self.set_seats(Place::Cpu, 1);
         }
         for s in self.seats.iter_mut().filter(|s| s.place == Place::Cpu) {
-            s.by = Some(id.into());
+            (s.by, s.sure) = (Some(id.into()), true);
         }
         self.loose.retain(|x| x != id);
         if let Some(f) = self.fans.get_mut(id).filter(|f| !f.seen) {
@@ -454,23 +457,18 @@ impl Config {
         self.arrange();
     }
 
-    /// Человек нажал на вентилятор, пока крутился разъём `id`: теперь это его вентилятор. Повторное нажатие отвязывает.
-    /// Ложь: этого не может быть, обороты вентилятора уже видны на другом разъёме, а на этом их нет.
-    pub fn claim_seat(&mut self, seat: usize, id: &str) -> bool {
-        let Some(owner) = self.seats.get(seat).map(|s| s.by.clone()) else { return false };
-        if !self.sighted(id) && owner.is_some_and(|o| o != id && self.sighted(&o)) {
-            return false;
-        }
-        let s = &mut self.seats[seat];
-        let mine = s.by.as_deref() == Some(id);
-        let was = std::mem::replace(&mut s.by, (!mine).then(|| id.to_string()));
-        for x in was.iter().map(String::as_str).chain([id]) {
+    /// Человек сам сказал, какой разъём крутит этот вентилятор. С ним не спорим.
+    pub fn bind(&mut self, seat: usize, id: Option<&str>) {
+        let Some(s) = self.seats.get_mut(seat) else { return };
+        s.sure = id.is_some();
+        let was = std::mem::replace(&mut s.by, id.map(String::from));
+        for x in was.iter().map(String::as_str).chain(id) {
             let owns = self.owns(x);
             self.loose.retain(|l| l != x);
             if !owns {
                 self.loose.push(x.into());
             }
-            // Оборотов плата не видит, но человек видел, что разъём крутит.
+            // Оборотов плата не видит, но человек слышал, что разъём крутит.
             if let Some(f) = self.fans.get_mut(x)
                 && (!f.seen || f.blind)
             {
@@ -479,20 +477,16 @@ impl Config {
         }
         self.cooler_apart &= !self.seats.iter().any(|s| s.place == Place::Cpu && s.by.is_some());
         self.arrange();
-        true
     }
 
-    pub fn restore_seats(&mut self, seats: Vec<Seat>, loose: Vec<String>) {
-        (self.seats, self.loose) = (seats, loose);
-        let card: Vec<String> = self.fans.iter().filter(|(_, f)| f.place == Place::Gpu && f.spots != 0).map(|(id, _)| id.clone()).collect();
-        self.name_card(&card);
-        for (id, f) in &mut self.fans {
-            // Разъём без датчика нашли во время сверки, а сверку отменили.
-            if f.blind && !self.seats.iter().any(|s| s.by.as_ref() == Some(id)) {
-                (f.seen, f.blind) = (false, false);
-            }
-        }
-        self.arrange();
+    /// Разъём крутит вентилятор на этом месте: свободный, а если таких нет, ещё один.
+    pub fn seat_header(&mut self, id: &str, place: Place) {
+        let free = self.seats.iter().position(|s| s.place == place && s.by.is_none());
+        let i = free.unwrap_or_else(|| {
+            self.seats.push(Seat { place, by: None, sure: false });
+            self.seats.len() - 1
+        });
+        self.bind(i, Some(id));
     }
 
     /// Вентилятор вынули из корпуса.
@@ -510,7 +504,7 @@ impl Config {
             if let Some(s) = self.seats.iter_mut().find(|s| s.place == place && s.by.is_none()) {
                 s.by = Some(id.into());
             } else if k == 0 || self.seats_at(place) < 3 {
-                self.seats.push(Seat { place, by: Some(id.into()) });
+                self.seats.push(Seat { place, by: Some(id.into()), sure: false });
             }
         }
     }
@@ -652,7 +646,7 @@ impl Config {
 
     /// Вентилятор крутится, обороты видны, а место его отдано разъёму, на котором оборотов нет. Так не бывает: возвращаем.
     fn take_back(&mut self, id: &str, place: Place) {
-        let wrong = |c: &Self, s: &Seat| s.by.as_ref().is_some_and(|b| c.fans.get(b).is_some_and(|f| f.blind));
+        let wrong = |c: &Self, s: &Seat| !s.sure && s.by.as_ref().is_some_and(|b| c.fans.get(b).is_some_and(|f| f.blind));
         let Some(i) = self.seats.iter().position(|s| s.place == place && wrong(self, s)) else { return };
         let was = self.seats[i].by.replace(id.into());
         self.loose.retain(|x| x != id);
@@ -669,7 +663,7 @@ impl Config {
         let board = self.fans.values().any(|f| f.seen && f.place != Place::Gpu);
         let front = if seen(Place::Front) { 0 } else { self.front.unwrap_or(2).min(3) as usize };
         let list = [(Place::Pump, seen(Place::Pump) as usize), (Place::Cpu, 1), (Place::Front, front), (Place::Rear, !board as usize)];
-        self.seats = list.into_iter().flat_map(|(place, n)| (0..n).map(move |_| Seat { place, by: None })).collect();
+        self.seats = list.into_iter().flat_map(|(place, n)| (0..n).map(move |_| Seat { place, by: None, sure: false })).collect();
     }
 
     /// Первый разъём основного чипа ITE на всех известных платах подписан CPU_FAN. У второго чипа там корпусные.
@@ -998,34 +992,34 @@ mod tests {
     fn fans_never_vanish_from_the_case() {
         let mut c = Config::default();
         c.settle(&board());
-        c.claim_seat(0, CPU);
-        c.claim_seat(3, REAR);
+        c.bind(0, None);
+        c.bind(3, None);
         assert!(c.seats.iter().all(|s| s.by.is_none()));
         // Первый разъём крутит передние, третий задний, а кулер не откликнулся.
-        c.claim_seat(1, CPU);
-        c.claim_seat(2, CPU);
-        c.claim_seat(3, REAR);
+        c.bind(1, Some(CPU));
+        c.bind(2, Some(CPU));
+        c.bind(3, Some(REAR));
         c.settle(&board());
         assert_eq!(look(&c), [(Place::Cpu, "-"), (Place::Front, CPU), (Place::Front, CPU), (Place::Rear, REAR)]);
         assert_eq!((c.fans[CPU].place, c.fans[CPU].label.as_str()), (Place::Front, "Передние"));
         assert!(c.maybe_cpu(CPU) && c.maybe_cpu(REAR) && !c.maybe_cpu(G1));
         // Кулер на том же проводе: управляем как кулером.
-        c.claim_seat(0, CPU);
+        c.bind(0, Some(CPU));
         assert_eq!((c.fans[CPU].place, c.fans[CPU].label.as_str()), (Place::Cpu, "Кулер и передние"));
         assert!(!c.maybe_cpu(REAR));
         // Отвязанный разъём сам обратно не садится, и чужое место он не занимает.
-        c.claim_seat(3, REAR);
+        c.bind(3, None);
         c.settle(&board());
         assert_eq!((c.seats.len(), c.seats[3].by.as_ref(), c.fans[REAR].label.as_str()), (4, None, "Разъём 3"));
         // Разъём без датчика крутит, человек видел.
-        c.claim_seat(3, NONE);
+        c.bind(3, Some(NONE));
         assert!(c.fans[NONE].seen && c.fans[NONE].blind);
-        let was = (c.seats.clone(), c.loose.clone());
-        c.claim_seat(3, NONE);
+        c.bind(3, None);
         assert!(!c.fans[NONE].seen);
-        c.claim_seat(1, NONE);
-        c.restore_seats(was.0, was.1);
-        assert_eq!((c.fans[CPU].label.as_str(), c.fans[NONE].label.as_str()), ("Кулер и передние", "Задний"));
+        // Место можно назвать и от разъёма.
+        c.seat_header(REAR, Place::Rear);
+        c.seat_header(NONE, Place::Rear);
+        assert_eq!((c.seats_at(Place::Rear), c.fans[REAR].label.as_str(), c.fans[NONE].label.as_str()), (2, "Задний 1", "Задний 2"));
     }
 
     /// Случай с живого ПК: в сверке задний отдали пустому разъёму, и обороты пропали.
@@ -1033,7 +1027,6 @@ mod tests {
     fn empty_header_cannot_steal_a_visible_fan() {
         let mut c = Config::default();
         c.settle(&board());
-        assert!(!c.claim_seat(3, NONE) && c.seats[3].by.as_deref() == Some(REAR));
         // Настройки, испорченные прошлой версией, чинятся сами.
         c.seats[3].by = Some(NONE.into());
         c.loose = vec![REAR.into()];
@@ -1044,13 +1037,17 @@ mod tests {
         let was = c.clone();
         c.settle(&board());
         assert_eq!(c, was);
+        // А если человек выбрал пустой разъём сам, оставляем как он сказал.
+        c.bind(3, Some(NONE));
+        c.settle(&board());
+        assert_eq!((c.seats[3].by.as_deref(), c.fans[REAR].label.as_str()), (Some(NONE), "Разъём 3"));
     }
 
     #[test]
     fn cooler_search_result_is_kept() {
         let mut c = Config::default();
         c.settle(&board());
-        c.claim_seat(0, CPU);
+        c.bind(0, None);
         assert!(c.maybe_cpu(REAR));
         c.cooler_apart = true;
         c.settle(&board());
@@ -1068,7 +1065,7 @@ mod tests {
     fn case_follows_the_count() {
         let mut c = Config::default();
         c.settle(&board());
-        c.claim_seat(1, NONE);
+        c.bind(1, Some(NONE));
         c.set_seats(Place::Front, 1);
         // Убираем того, кого никто не крутит.
         assert_eq!(c.seats.iter().find(|s| s.place == Place::Front).unwrap().by.as_deref(), Some(NONE));
