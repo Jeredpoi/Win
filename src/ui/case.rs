@@ -30,6 +30,8 @@ pub struct CaseView {
     still: Layers,
     /// Вершины и индексы прошлого кадра.
     size: (usize, usize),
+    /// На какое место нажали последним: на одном разъёме их бывает несколько.
+    pub picked: std::cell::Cell<Option<usize>>,
 }
 
 /// Один вентилятор на схеме.
@@ -109,7 +111,7 @@ fn mount(place: Place, i: usize, n: usize, water: bool) -> Rotor {
 }
 
 impl CaseView {
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, live: &Live, cfg: &Config, selected: &mut Option<String>, step: Option<f32>, asked: Option<&str>) -> Option<Who> {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, live: &Live, cfg: &Config, selected: &mut Option<String>, step: Option<f32>) {
         let p = pal(ui);
         let g = ui.painter_at(rect);
         let (animate, dt) = (step.is_some(), step.unwrap_or(0.0));
@@ -289,7 +291,7 @@ impl CaseView {
         }
 
         // Обороты под каждым вентилятором, если им есть место.
-        if k > 0.8 && asked.is_none() {
+        if k > 0.8 {
             for (i, (c, place, r)) in fans.iter().enumerate() {
                 // На одном разъёме обороты одни на всех, повторять их незачем.
                 if c.id.starts_with(FREE) || fans[..i].iter().any(|f| f.0.id == c.id && f.1 == *place) {
@@ -343,36 +345,6 @@ impl CaseView {
             }
         }
 
-        // Человек показывает, какие вентиляторы откликнулись: обводим каждый.
-        let asked = asked?;
-        let mut hit = None;
-        for ((_, place, r), who) in fans.iter().zip(&whos) {
-            let on = match who {
-                Who::Seat(i) => cfg.seats[*i].by.as_deref() == Some(asked),
-                Who::Card(i) => cfg.fans.get(asked).is_some_and(|f| f.spots >> i & 1 == 1),
-            };
-            // Пока крутится разъём платы, карту не спрашиваем, и наоборот.
-            if (*place == Place::Gpu) != cfg.fans.get(asked).is_some_and(|f| f.place == Place::Gpu) {
-                continue;
-            }
-            let b = shown(&s, r);
-            let area = Rect::from_center_size(b.center(), b.size().max(Vec2::splat(30.0))).expand(3.0).intersect(rect);
-            let resp = ui.interact(area, Id::unique(("mark", format!("{who:?}"))), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, place.name()));
-            let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered() || resp.has_focus(), 0.12);
-            g.rect_filled(area, 7.0, p.signal.gamma_multiply(if on { 0.28 } else { 0.0 } + 0.22 * hover));
-            g.rect_stroke(area, 7.0, Stroke::new(1.5 + hover, p.signal), StrokeKind::Inside);
-            // Галочка или пустой кружок.
-            let c = area.center();
-            g.circle(c, 13.0, if on { p.signal } else { CHAMBER.gamma_multiply(0.85) }, Stroke::new(2.0, if on { p.on_signal } else { CHAMBER_INK }));
-            if on {
-                g.add(Shape::line(vec![c + vec2(-5.5, 0.5), c + vec2(-1.5, 4.5), c + vec2(6.0, -4.5)], Stroke::new(2.5, p.on_signal)));
-            }
-            if resp.clicked() {
-                hit = Some(*who);
-            }
-        }
-        hit
     }
 
     /// Нажатие, подсказка и фокус. Область не меньше 28 точек, даже если вентилятор виден почти с торца.
@@ -386,6 +358,9 @@ impl CaseView {
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
         if resp.clicked() {
             *selected = Some(ctl.id.clone());
+            if let Who::Seat(i) = who {
+                self.picked.set(Some(i));
+            }
         }
         let focus = resp.has_focus().then(|| hit.expand(3.0));
         let look = Look {

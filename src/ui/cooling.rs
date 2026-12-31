@@ -7,10 +7,9 @@ use crate::sys::energy::EcoMode;
 
 #[derive(Default)]
 pub struct State {
-    pub(super) placing: Option<places::Placing>,
     /// Наверху есть вопрос к человеку, поэтому «делать ничего не нужно» было бы неправдой.
     asking: bool,
-    case: case::CaseView,
+    pub(super) case: case::CaseView,
     lap: lap::LapView,
     pub(super) selected: Option<String>,
     rename: Option<String>,
@@ -63,18 +62,14 @@ impl App {
             self.cooling.lap.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, self.step);
             return charts::history(ui, hist.shrink2(vec2(20.0, 8.0)), &self.live, self.cooling.span.get_or_insert(300), None);
         }
-        let asked = self.cooling.placing.as_ref().and_then(|p| p.asked()).map(String::from);
-        let hit = self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.step, asked.as_deref());
-        if let (Some(id), Some(who)) = (asked, hit) {
-            self.mark_fan(&id, who);
-        }
+        self.cooling.case.show(ui, scheme.shrink2(vec2(18.0, 8.0)), &self.live, &self.cfg, &mut self.cooling.selected, self.step);
         let preset = self.cfg.preset(&self.live.preset);
         let target = preset.filter(|p| p.default_mode == Mode::Smart || p.fans.values().any(|m| *m == Mode::Smart)).map(|p| p.smart.target);
         charts::history(ui, hist.shrink2(vec2(20.0, 8.0)), &self.live, self.cooling.span.get_or_insert(300), target);
     }
 
     /// Выбрано место, которое никто не крутит.
-    fn orphan_seat(&self, id: &str) -> Option<usize> {
+    pub(super) fn orphan_seat(&self, id: &str) -> Option<usize> {
         let i: usize = id.strip_prefix(case::FREE)?.parse().ok()?;
         self.cfg.seats.get(i).is_some_and(|s| s.by.is_none()).then_some(i)
     }
@@ -197,11 +192,6 @@ impl App {
                 }
             });
         }
-        // Плата не подписала разъёмы, поэтому места угаданы.
-        let vague = self.live.frame.controls.iter().any(|c| c.name.starts_with("Fan #") && self.cfg.fans.get(&c.id).is_some_and(|f| f.seen));
-        if vague && fresh("seats") {
-            return self.offer_placing(ui);
-        }
         if fresh("check") && self.to_check().iter().any(|id| self.cfg.fans[id].max_rpm.is_none()) {
             block(ui, |ui| {
                 ui.label(RichText::new("Проверить вентиляторы?").font(bold(17.0)));
@@ -234,7 +224,7 @@ impl App {
     pub(super) fn ask_check_all(&mut self) {
         let mut text = format!("По очереди каждый разгонится, потом замедлится, а корпусные ещё и ненадолго встанут. Это займёт {}. Если станет горячо, проверка прервётся сама.", minutes(self.to_check().len() as f32));
         if !self.cfg.fans.values().any(|f| f.place == Place::Pump) {
-            text += "\n\nЕсли у вас водяное охлаждение, сначала пройдите сверку «Где какой вентилятор» и укажите, где помпа. Ей останавливаться нельзя.";
+            text += "\n\nЕсли у вас водяное охлаждение, сначала откройте «Что стоит в корпусе», выберите «Водянка» и укажите разъём помпы. Ей останавливаться нельзя.";
         }
         self.ask("Проверить все вентиляторы?", text, "Проверить", |app, _| app.engine.send(Cmd::CalibrateAll));
     }
@@ -348,7 +338,7 @@ impl App {
                 let stuck = self.live.stalled.contains(&c.id);
                 let speed = match c.rpm {
                     _ if stuck => "не крутится".into(),
-                    _ if self.cfg.fans[&c.id].blind => "без датчика".into(),
+                    _ if self.cfg.fans[&c.id].blind => format!("{:.0}%, без датчика", c.value.unwrap_or(0.0)),
                     None => "–".into(),
                     Some(v) if v < 1.0 => "стоит".into(),
                     Some(v) => format!("{:.0} об/мин", ease(ui, r.id.with("rpm"), v, 0.8)),
@@ -371,22 +361,14 @@ impl App {
                 }
             }
         });
-        ui.add_space(4.0);
-        if ui.add_enabled(!self.testing(), Button::new("Схема не похожа на ваш ПК?")).clicked() {
-            self.start_placing();
-        }
         ui.add_space(12.0);
     }
 
     fn inspector(&mut self, ui: &mut Ui) {
-        if self.cooling.placing.is_some() {
-            return self.place_fans(ui);
-        }
         self.verdict(ui);
         let top = ui.cursor().top();
         self.todo(ui);
         self.cooling.asking = ui.cursor().top() > top;
-        self.fan_list(ui);
         let pi = self.shown_preset();
         let mut shown = None;
         match self.cooling.selected.clone() {
@@ -403,26 +385,26 @@ impl App {
                 }
                 Some(ctl) => {
                     self.fan_now(ui, &ctl);
-                    self.fan_speed(ui, &ctl, pi);
+                    self.fan_mode(ui, &ctl, pi);
+                    ui.add_space(6.0);
+                    if !ctl.is_gpu() {
+                        match self.picked_seat() {
+                            Some(seat) => self.headers(ui, seat),
+                            None if self.cfg.fans[&id].seen => self.stray(ui, &id),
+                            None => {}
+                        }
+                    }
                     shown = Some(ctl);
                 }
             },
         }
-        ui.add_space(10.0);
+        ui.add_space(12.0);
+        self.fan_list(ui);
         // Дальше то, без чего можно обойтись. Три раздела: этот вентилятор, весь пресет, уход.
         if let Some(ctl) = shown {
-            let brief = match self.cfg.presets[pi].mode(&ctl.id) {
-                Mode::Smart => "умный",
-                Mode::Curve(_) => "график",
-                Mode::Fixed(_) => "ручной",
-                Mode::Bios => "BIOS",
-            };
-            fold(ui, "fan", "Тонкая настройка вентилятора", brief, |ui| {
-                self.fan_mode(ui, &ctl, pi);
-                ui.add_space(6.0);
-                self.fan_setup(ui, &ctl, pi);
-            });
+            fold(ui, "fan", "Тишина и гул", "", |ui| self.fan_setup(ui, &ctl, pi));
         }
+        fold(ui, "parts", "Что стоит в корпусе", "", |ui| self.case_parts(ui));
         self.preset_tools(ui, pi);
         let [cpu, gpu] = self.live.health;
         let dirty = [cpu, gpu].iter().flatten().any(|t| t.delta >= DIRTY);
@@ -607,20 +589,6 @@ impl App {
         ui.add_space(4.0);
     }
 
-    /// Единственный ползунок на виду: тише или быстрее только этот.
-    fn fan_speed(&mut self, ui: &mut Ui, ctl: &crate::hw::Control, pi: usize) {
-        let Some(fan) = self.cfg.fans.get_mut(&ctl.id).filter(|f| f.seen) else { return };
-        if *self.cfg.presets[pi].mode(&ctl.id) != Mode::Smart {
-            return;
-        }
-        slide_from(ui, "Только этот вентилятор", &mut fan.trim, -20.0..=40.0, Some(0.0), |v| match v {
-            0.0 => "сам".into(),
-            v if v < 0.0 => format!("тише на {:.0}%", -v),
-            v => format!("быстрее на {v:.0}%"),
-        });
-        ends(ui, "тише", "быстрее");
-    }
-
     fn fan_mode(&mut self, ui: &mut Ui, ctl: &crate::hw::Control, pi: usize) {
         let id = &ctl.id;
         let preset = &mut self.cfg.presets[pi];
@@ -662,7 +630,12 @@ impl App {
                 source_combo(ui, &mut c.source, fan.place, &self.live);
             }
             Mode::Smart => {
-                hint(ui, "«Тяга» сама держит температуру на самых тихих оборотах. Это лучший выбор, если вы не хотите разбираться.");
+                slide_from(ui, "Этот вентилятор", &mut fan.trim, -20.0..=40.0, Some(0.0), |v| match v {
+                    0.0 => "сам".into(),
+                    v if v < 0.0 => format!("тише на {:.0}%", -v),
+                    v => format!("быстрее на {v:.0}%"),
+                });
+                ends(ui, "тише", "быстрее");
             }
         }
         if mode != was {
@@ -682,7 +655,7 @@ impl App {
         }
     }
 
-    fn spin_button(&mut self, ui: &mut Ui, id: &str) {
+    pub(super) fn spin_button(&mut self, ui: &mut Ui, id: &str) {
         let free = self.live.spinning.is_none() && self.live.calibration.is_none();
         if ui.add_enabled(free, Button::new("Раскрутить на пару секунд")).on_hover_text("Чтобы узнать на слух, какой это вентилятор").clicked() {
             self.engine.send(Cmd::Spin(id.to_string()));
@@ -701,17 +674,11 @@ impl App {
             }
             self.spin_button(ui, id);
         } else {
-            caption(ui, "Крутит");
-            ui.label(if self.cfg.owns(id) { self.cfg.name_header(id) } else { "пока неизвестно кого".into() });
-            if ui.button("Не он? Сверить с корпусом").clicked() {
-                self.start_placing();
-            }
             let fan = &self.cfg.fans[id];
             if fan.place == Place::Pump {
                 hint(ui, format!("Помпа не опускается ниже {:.0}%, иначе процессор перегреется.", fan.low()));
-                return self.spin_button(ui, id);
+                return;
             }
-            self.spin_button(ui, id);
         }
         let fan = self.cfg.fans.get_mut(id).unwrap();
         ui.add_space(4.0);
@@ -741,7 +708,7 @@ impl App {
                     let (id, label) = (id.clone(), fan.label.clone());
                     self.ask(
                         format!("Проверить «{label}»?"),
-                        "Вентилятор разгонится и ненадолго остановится. Если к этому разъёму подключена помпа водяного охлаждения, нажмите «Отмена» и пройдите сверку «Где какой вентилятор» и укажите водянку.",
+                        "Вентилятор разгонится и ненадолго остановится. Если к этому разъёму подключена помпа водяного охлаждения, нажмите «Отмена» и выберите «Водянка» в разделе «Что стоит в корпусе».",
                         "Проверить",
                         move |app, _| app.engine.send(Cmd::Calibrate(id)),
                     );
@@ -934,6 +901,11 @@ pub(super) fn pair(ui: &mut Ui, yes: &str, no: &str) -> Option<bool> {
 
 pub(super) fn caption(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).font(bold(15.0)));
+}
+
+/// Как узнать вентилятор без схемы.
+pub(super) fn spin_hint(ui: &mut Ui) {
+    hint(ui, "Не знаете? Нажмите «Раскрутить» и посмотрите, кто разогнался.");
 }
 
 /// Что значат края ползунка.
